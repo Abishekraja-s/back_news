@@ -49,6 +49,51 @@ const hash = (s) => {
 export const buildFingerprint = (item) =>
   hash([item.officialUrl || item.sourceUrl || '', item.title || '', item.publishedAt || ''].join('|'));
 
+/**
+ * Official Indian government hosts only (.gov.in / .nic.in).
+ * Blocks private news sites, Google News wrappers, blogs, etc.
+ */
+export const isOfficialGovernmentHost = (hostname = '') => {
+  const host = String(hostname || '')
+    .toLowerCase()
+    .replace(/^www\./, '')
+    .trim();
+  if (!host) return false;
+  if (host === 'news.google.com' || host.endsWith('.news.google.com')) return false;
+  if (host.endsWith('.gov.in')) return true;
+  if (host.endsWith('.nic.in')) return true;
+  return false;
+};
+
+export const isOfficialGovernmentUrl = (url = '') => {
+  const raw = String(url || '').trim();
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    if (!/^https?:$/i.test(parsed.protocol)) return false;
+    return isOfficialGovernmentHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+};
+
+/** True when feed itself is a private aggregator (e.g. Google News RSS). */
+export const isPrivateAggregatorFeed = (url = '') => {
+  const u = String(url || '').toLowerCase();
+  return (
+    u.includes('news.google.com') ||
+    u.includes('googleapis.com/news') ||
+    u.includes('bing.com/news')
+  );
+};
+
+/** Prefer official link; fall back to source site if it is also .gov.in / .nic.in */
+export const isOfficialGovernmentItem = (item = {}) => {
+  if (isOfficialGovernmentUrl(item.officialUrl)) return true;
+  if (isOfficialGovernmentUrl(item.sourceUrl)) return true;
+  return false;
+};
+
 export const parseRssItems = (xml = '') => {
   const items = [];
   const blocks = xml.match(/<item[\s\S]*?<\/item>/gi) || [];
@@ -334,54 +379,27 @@ export const DEFAULT_SOURCES = [
     isActive: false,
   },
   {
-    name: 'Tamil Nadu Government — Updates',
+    name: 'Tamil Nadu Government Portal',
     level: 'tamil_nadu',
     department: 'Government of Tamil Nadu',
-    /** Public Google News RSS (tn.gov.in has no official RSS). Admin can replace with an official feed URL. */
-    feedUrl:
-      'https://news.google.com/rss/search?q=%22Government%20of%20Tamil%20Nadu%22%20OR%20%22Tamil%20Nadu%20government%22%20(notification%20OR%20scheme%20OR%20order%20OR%20GO)&hl=en-IN&gl=IN&ceid=IN:en',
+    /** Official portal only — no Google News / private media feeds */
+    feedUrl: '',
     websiteUrl: 'https://www.tn.gov.in',
     category: 'announcement',
     language: 'en',
     keywords: [],
-    isActive: true,
+    isActive: false,
   },
   {
-    name: 'TNPSC & Tamil Nadu Govt Jobs',
-    level: 'tamil_nadu',
-    department: 'TNPSC / Tamil Nadu Recruitments',
-    /** Public Google News RSS covering TNPSC/TRB/MRB/TNUSRB job notifications */
-    feedUrl:
-      'https://news.google.com/rss/search?q=TNPSC%20OR%20TNUSRB%20OR%20%22Tamil%20Nadu%22%20(TRB%20OR%20MRB)%20(notification%20OR%20recruitment%20OR%20vacancy%20OR%20job)&hl=en-IN&gl=IN&ceid=IN:en',
-    websiteUrl: 'https://www.tnpsc.gov.in',
-    category: 'job',
-    language: 'en',
-    keywords: [],
-    isActive: true,
-  },
-  {
-    name: 'தமிழ்நாடு அரசு — அறிவிப்புகள் (Tamil)',
-    level: 'tamil_nadu',
-    department: 'தமிழ்நாடு அரசு',
-    feedUrl:
-      'https://news.google.com/rss/search?q=%E0%AE%A4%E0%AE%AE%E0%AE%BF%E0%AE%B4%E0%AF%8D%E0%AE%A8%E0%AE%BE%E0%AE%9F%E0%AF%81%20%E0%AE%85%E0%AE%B0%E0%AE%9A%E0%AF%81%20OR%20TNPSC%20(%E0%AE%85%E0%AE%B1%E0%AE%BF%E0%AE%B5%E0%AE%BF%E0%AE%AA%E0%AF%8D%E0%AE%AA%E0%AF%81%20OR%20%E0%AE%A4%E0%AE%BF%E0%AE%9F%E0%AF%8D%E0%AE%9F%E0%AE%AE%E0%AF%8D%20OR%20%E0%AE%A8%E0%AE%BF%E0%AE%AF%E0%AE%AE%E0%AE%A9%E0%AE%AE%E0%AF%8D)&hl=ta&gl=IN&ceid=IN:ta',
-    websiteUrl: 'https://www.tn.gov.in',
-    category: 'announcement',
-    language: 'ta',
-    keywords: [],
-    isActive: true,
-  },
-  {
-    name: 'TNPSC நியமனங்கள் (Tamil)',
+    name: 'TNPSC Official',
     level: 'tamil_nadu',
     department: 'TNPSC',
-    feedUrl:
-      'https://news.google.com/rss/search?q=TNPSC%20OR%20%E0%AE%A4%E0%AE%AE%E0%AE%BF%E0%AE%B4%E0%AF%8D%E0%AE%A8%E0%AE%BE%E0%AE%9F%E0%AF%81%20(%E0%AE%B5%E0%AF%87%E0%AE%B2%E0%AF%88%E0%AE%B5%E0%AE%BE%E0%AE%AF%E0%AF%8D%E0%AE%AA%E0%AF%8D%E0%AE%AA%E0%AF%81%20OR%20%E0%AE%A8%E0%AE%BF%E0%AE%AF%E0%AE%AE%E0%AE%A9%E0%AE%AE%E0%AF%8D%20OR%20recruitment%20OR%20notification)&hl=ta&gl=IN&ceid=IN:ta',
+    feedUrl: '',
     websiteUrl: 'https://www.tnpsc.gov.in',
     category: 'job',
-    language: 'ta',
+    language: 'en',
     keywords: [],
-    isActive: true,
+    isActive: false,
   },
 ];
 
@@ -411,8 +429,22 @@ export const fetchFromSource = async (source, globalKeywords = [], maxItems = 20
   const sourceLang = source.language || 'en';
   const feedUrl = normalizeKnownFeedUrl(source.feedUrl);
 
+  // Never pull private aggregators / news portals
+  if (isPrivateAggregatorFeed(feedUrl) || isPrivateAggregatorFeed(source.apiUrl || '')) {
+    return {
+      items: [],
+      source: source.name,
+      skipped: true,
+      reason: 'Private aggregator feeds are disabled — official .gov.in / .nic.in only',
+    };
+  }
+
   if (isPibFeedUrl(feedUrl) && sourceLang === 'en') {
-    return fetchPibEnglishFromSource(source, globalKeywords, maxItems);
+    const pib = await fetchPibEnglishFromSource(source, globalKeywords, maxItems);
+    return {
+      ...pib,
+      items: (pib.items || []).filter((item) => isOfficialGovernmentItem(item)),
+    };
   }
 
   let raw = [];
@@ -459,7 +491,8 @@ export const fetchFromSource = async (source, globalKeywords = [], maxItems = 20
         keywords,
         isImportant: item.categoryHint === 'alert' || /alert|emergency|urgent/i.test(title),
       };
-    });
+    })
+    .filter((item) => isOfficialGovernmentItem(item));
 
   return { items, source: source.name, skipped: false };
 };
@@ -471,4 +504,7 @@ export default {
   parseRssItems,
   normalizeKnownFeedUrl,
   pibListingFeedUrl,
+  isOfficialGovernmentUrl,
+  isOfficialGovernmentItem,
+  isPrivateAggregatorFeed,
 };

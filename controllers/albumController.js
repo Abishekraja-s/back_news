@@ -596,7 +596,7 @@ export const createFromTodayNews = async (req, res, next) => {
     }
 
     const combinedTitle = usedFallback
-      ? `Latest News Photos`
+      ? `சமீபத்திய செய்திப் புகைப்படங்கள்`
       : `Today's News — ${labelDate}`;
     const combinedSlugBase = usedFallback ? 'latest-news-photos' : `todays-news-${labelDate}`;
     let combined = await Album.findOne({ slug: combinedSlugBase });

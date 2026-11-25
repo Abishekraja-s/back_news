@@ -9,6 +9,8 @@ import {
   buildFingerprint,
   DEFAULT_SOURCES,
   fetchFromSource,
+  isOfficialGovernmentItem,
+  isPrivateAggregatorFeed,
   normalizeKnownFeedUrl,
 } from '../services/governmentFetchService.js';
 import { isMostlyEnglish } from '../services/governmentTextUtils.js';
@@ -22,6 +24,21 @@ const filterByPreferredLanguage = (items, preferred = 'en') => {
   }
   return items.filter((n) => !isMostlyEnglish(`${n.title || ''} ${n.summary || ''}`));
 };
+
+/** Public list: official .gov.in / .nic.in links only (no private news sites) */
+const filterOfficialGovernmentOnly = (items = []) =>
+  (items || []).filter((n) => isOfficialGovernmentItem(n));
+
+/** Mongo filter — official government hosts only (fast path; no full-table scan) */
+const officialGovernmentUrlFilter = () => ({
+  $or: [
+    { officialUrl: { $regex: '\\.(gov|nic)\\.in([/?#]|$)', $options: 'i' } },
+    { sourceUrl: { $regex: '\\.(gov|nic)\\.in([/?#]|$)', $options: 'i' } },
+  ],
+});
+
+const PUBLIC_LIST_SELECT =
+  'title titleTamil summary summaryTamil category level department publishedAt officialUrl sourceUrl sourceName isImportant';
 
 /** Disable imported Hindi items when site is English-only */
 const disableNonEnglishNotifications = async (preferred = 'en') => {
@@ -117,69 +134,37 @@ export const getOrCreateGovConfig = async () => {
       }
     }
 
-    // Tamil Nadu: old template had empty feedUrl + isActive:false → nothing ever appeared
-    const tnDefaults = DEFAULT_SOURCES.filter((s) => s.level === 'tamil_nadu');
-    const tnGovDefault = tnDefaults.find((s) => /government/i.test(s.name)) || tnDefaults[0];
-    const tnJobDefault = tnDefaults.find((s) => /job|tnpsc/i.test(s.name)) || tnDefaults[1];
-
+    // Disable Google News / private aggregator feeds — official .gov.in only
     config.sources.forEach((s) => {
-      if (s.level !== 'tamil_nadu') return;
-      const isLegacyEmpty =
-        !String(s.feedUrl || '').trim() &&
-        /tamil\s*nadu\s*government/i.test(s.name || '');
-      if (isLegacyEmpty && tnGovDefault?.feedUrl) {
-        s.name = tnGovDefault.name;
-        s.feedUrl = tnGovDefault.feedUrl;
-        s.websiteUrl = s.websiteUrl || tnGovDefault.websiteUrl;
-        s.category = tnGovDefault.category || s.category || 'announcement';
-        s.language = tnGovDefault.language || 'en';
-        s.isActive = true;
+      const feed = String(s.feedUrl || s.apiUrl || '');
+      if (isPrivateAggregatorFeed(feed) && s.isActive !== false) {
+        s.isActive = false;
         changed = true;
       }
     });
-
-    const hasActiveTn = config.sources.some(
-      (s) => s.level === 'tamil_nadu' && s.isActive !== false && String(s.feedUrl || s.apiUrl || '').trim()
-    );
-    if (!hasActiveTn && tnGovDefault) {
-      config.sources.push({ ...tnGovDefault });
-      changed = true;
-    }
-
-    const hasTnJobs = config.sources.some(
-      (s) =>
-        s.level === 'tamil_nadu' &&
-        s.isActive !== false &&
-        String(s.feedUrl || '').trim() &&
-        (/job|tnpsc|recruit/i.test(s.name || '') || s.category === 'job')
-    );
-    if (!hasTnJobs && tnJobDefault) {
-      config.sources.push({ ...tnJobDefault });
-      changed = true;
-    }
-
-    // Ensure Tamil-language TN feeds exist (hl=ta)
-    const tnTamilDefaults = DEFAULT_SOURCES.filter(
-      (s) => s.level === 'tamil_nadu' && s.language === 'ta'
-    );
-    for (const def of tnTamilDefaults) {
-      const exists = config.sources.some(
-        (s) =>
-          s.level === 'tamil_nadu' &&
-          (s.name === def.name ||
-            (String(s.feedUrl || '').includes('hl=ta') &&
-              s.category === def.category &&
-              /tamil|தமிழ்|tnpsc|நியமன/i.test(s.name || '')))
-      );
-      if (!exists) {
-        config.sources.push({ ...def });
-        changed = true;
-      }
-    }
   }
 
   if (changed) {
     config.markModified('sources');
+    await config.save();
+  }
+
+  // Soft-hide stored private news-site rows (keep DB history; hide from public)
+  if (!config.privateSitesHiddenAt) {
+    const active = await GovernmentNotification.find({
+      status: { $in: ['published', 'approved'] },
+      isActive: true,
+    })
+      .select('_id officialUrl sourceUrl')
+      .lean();
+    const privateIds = active.filter((n) => !isOfficialGovernmentItem(n)).map((n) => n._id);
+    if (privateIds.length) {
+      await GovernmentNotification.updateMany(
+        { _id: { $in: privateIds } },
+        { isActive: false, status: 'disabled', lastUpdatedAt: new Date() }
+      );
+    }
+    config.privateSitesHiddenAt = new Date();
     await config.save();
   }
 
@@ -209,6 +194,10 @@ const importItems = async (items, autoPublish, sourceId, preferredLanguage = 'bo
   let translateBudget = preferredLanguage === 'en' ? 0 : 5;
 
   for (const item of items) {
+    if (!isOfficialGovernmentItem(item)) {
+      skipped += 1;
+      continue;
+    }
     if (preferredLanguage === 'en' && !isMostlyEnglish(`${item.title} ${item.summary}`)) {
       skipped += 1;
       continue;
@@ -709,17 +698,23 @@ export const getPublic = async (req, res, next) => {
     const preferred = config.preferredLanguage || 'en';
     const base = { status: { $in: ['published', 'approved'] }, isActive: true };
 
+    const urlClause = officialGovernmentUrlFilter();
     const [latestRaw, alertsRaw] = await Promise.all([
       config.showLatestWidget
-        ? GovernmentNotification.find(base).sort({ publishedAt: -1 }).limit(limit * 3).lean()
+        ? GovernmentNotification.find({ ...base, ...urlClause })
+            .sort({ publishedAt: -1 })
+            .limit(limit * 2)
+            .select(PUBLIC_LIST_SELECT)
+            .lean()
         : [],
       config.showAlertsWidget
         ? GovernmentNotification.find({
             ...base,
-            $or: [{ isImportant: true }, { category: 'alert' }],
+            $and: [urlClause, { $or: [{ isImportant: true }, { category: 'alert' }] }],
           })
             .sort({ publishedAt: -1 })
-            .limit(limit * 3)
+            .limit(limit * 2)
+            .select(PUBLIC_LIST_SELECT)
             .lean()
         : [],
     ]);
@@ -761,13 +756,14 @@ export const getHub = async (req, res, next) => {
       status: { $in: ['published', 'approved'] },
       isActive: true,
       level: { $in: ['central', 'tamil_nadu'] },
+      ...officialGovernmentUrlFilter(),
     };
 
     const preferred = config.preferredLanguage || 'en';
     const rawItems = await GovernmentNotification.find(filter)
       .sort({ publishedAt: -1, fetchedAt: -1 })
-      .limit(limit * 4)
-      .select('title titleTamil summary summaryTamil category level department publishedAt officialUrl sourceName isImportant')
+      .limit(limit * 2)
+      .select(PUBLIC_LIST_SELECT)
       .lean();
 
     const items = filterByPreferredLanguage(rawItems, preferred).slice(0, limit);
@@ -803,8 +799,11 @@ export const getPublicList = async (req, res, next) => {
     if (req.query.category && GOV_CATEGORIES.includes(req.query.category)) {
       filter.category = req.query.category;
     }
+    const urlClause = officialGovernmentUrlFilter();
     if (req.query.important === '1' || req.query.important === 'true') {
-      filter.$or = [{ isImportant: true }, { category: 'alert' }];
+      filter.$and = [urlClause, { $or: [{ isImportant: true }, { category: 'alert' }] }];
+    } else {
+      Object.assign(filter, urlClause);
     }
     const q = String(req.query.q || '').trim();
     if (q) {
@@ -812,14 +811,27 @@ export const getPublicList = async (req, res, next) => {
     }
 
     const sort = q ? { score: { $meta: 'textScore' }, publishedAt: -1 } : { publishedAt: -1 };
-    const allRows = await GovernmentNotification.find(filter).sort(sort).lean();
-    const filtered = filterByPreferredLanguage(allRows, preferred);
-    const total = filtered.length;
-    const items = filtered.slice(skip, skip + limit);
+    // Oversample slightly for language filter; skip full collection count (slow on large DBs)
+    const oversample = preferred === 'both' ? limit : Math.min(limit * 3, 60);
+    const lite = req.query.lite === '1' || req.query.count === '0';
+    const rows = await GovernmentNotification.find(filter)
+      .sort(sort)
+      .skip(skip)
+      .limit(oversample)
+      .select(PUBLIC_LIST_SELECT)
+      .lean();
+    const items = filterOfficialGovernmentOnly(filterByPreferredLanguage(rows, preferred)).slice(
+      0,
+      limit
+    );
+    // Lite mode: approximate total so homepage stays fast
+    const total = lite
+      ? skip + items.length + (items.length >= limit ? limit : 0)
+      : await GovernmentNotification.countDocuments(filter);
 
     res.json({
       success: true,
-      enabled: config.showOnHomepage || total > 0,
+      enabled: config.showOnHomepage || items.length > 0 || total > 0,
       data: items,
       pagination: {
         page,

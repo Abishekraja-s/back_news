@@ -79,6 +79,16 @@ export const isSmtpConfigured = (smtp) =>
 const isResendConfigured = (cfg) => Boolean(cfg.resendApiKey && cfg.smtp.fromEmail);
 const isBrevoConfigured = (cfg) => Boolean(cfg.brevoApiKey && cfg.smtp.fromEmail);
 
+/** Render and similar hosts block outbound SMTP 587/465. */
+export const isSmtpBlockedHost = () =>
+  Boolean(
+    process.env.RENDER ||
+      process.env.RENDER_EXTERNAL_HOSTNAME ||
+      process.env.RENDER_EXTERNAL_URL ||
+      process.env.MAIL_SKIP_SMTP === '1' ||
+      process.env.SKIP_SMTP === '1'
+  );
+
 /** Prefer HTTPS APIs on Render/cloud hosts (SMTP 587/465 often blocked). */
 const resolveProviderOrder = (cfg) => {
   const p = cfg.provider || 'auto';
@@ -86,12 +96,29 @@ const resolveProviderOrder = (cfg) => {
   if (p === 'brevo') return isBrevoConfigured(cfg) ? ['brevo'] : [];
   if (p === 'smtp') return isSmtpConfigured(cfg.smtp) ? ['smtp'] : [];
 
-  // auto: API first (works on Render), then SMTP
+  // auto: API first (works on Render); SMTP only when host allows it
   const order = [];
   if (isResendConfigured(cfg)) order.push('resend');
   if (isBrevoConfigured(cfg)) order.push('brevo');
-  if (isSmtpConfigured(cfg.smtp)) order.push('smtp');
+  if (isSmtpConfigured(cfg.smtp) && !isSmtpBlockedHost()) order.push('smtp');
   return order;
+};
+
+export const getMailStatus = async () => {
+  const cfg = await getMailSettings();
+  const smtpBlocked = isSmtpBlockedHost();
+  return {
+    provider: cfg.provider,
+    fromEmail: cfg.smtp.fromEmail || '',
+    resendConfigured: isResendConfigured(cfg),
+    brevoConfigured: isBrevoConfigured(cfg),
+    smtpConfigured: isSmtpConfigured(cfg.smtp),
+    smtpBlockedOnHost: smtpBlocked,
+    ready: resolveProviderOrder(cfg).length > 0,
+    hint: smtpBlocked
+      ? 'This host blocks SMTP. Set Resend or Brevo API key + From email (Admin → Settings or Render env).'
+      : '',
+  };
 };
 
 /** Turn raw OpenSSL / network errors into admin-friendly copy */
@@ -250,8 +277,12 @@ export const sendMail = async ({ to, subject, html, text }) => {
   const order = resolveProviderOrder(cfg);
 
   if (!order.length) {
+    const smtpOnlyBlocked =
+      isSmtpBlockedHost() && isSmtpConfigured(cfg.smtp) && !isResendConfigured(cfg) && !isBrevoConfigured(cfg);
     const err = new Error(
-      'Email is not configured. Set Resend/Brevo API (recommended on Render) or SMTP in Admin → Settings.'
+      smtpOnlyBlocked
+        ? 'Mail server timed out. Live hosts (Render) block SMTP 587/465 — switch to Resend or Brevo API in Admin → Settings.'
+        : 'Email is not configured. Set Resend/Brevo API (recommended on Render) or SMTP in Admin → Settings.'
     );
     err.code = 'SMTP_NOT_CONFIGURED';
     throw err;
@@ -275,7 +306,7 @@ export const sendMail = async ({ to, subject, html, text }) => {
     } catch (err) {
       lastErr = err;
       console.error(`[mail:${provider}]`, err.code || '', err.message);
-      // Try next provider (e.g. SMTP timeout → Resend already tried first in auto)
+      // Try next provider (e.g. API fail → next; SMTP skipped on Render in auto)
     }
   }
 

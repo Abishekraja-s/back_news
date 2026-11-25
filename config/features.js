@@ -155,7 +155,7 @@ export const DEFAULT_FEATURES = [
     key: 'top_news',
     name: 'Top News Today',
     nameTamil: 'இன்றைய முக்கிய செய்திகள்',
-    description: 'Featured and latest headlines',
+    description: 'Today’s headlines; auto-falls back to the last 7 days when today is empty',
     category: 'news',
     icon: 'news',
     status: 'live',
@@ -163,7 +163,7 @@ export const DEFAULT_FEATURES = [
     order: 70,
     row: 2,
     colSpan: 8,
-    config: { source: 'articles', limit: 4 },
+    config: { source: 'articles', limit: 4, days: 1, fallbackDays: 7 },
   },
   {
     key: 'important_today',

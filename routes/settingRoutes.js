@@ -5,6 +5,7 @@ import {
   getPublicSettings,
   uploadBrandSetting,
   uploadAndroidApkSetting,
+  sendTestEmail,
 } from '../controllers/settingController.js';
 import { protect, authorize } from '../middleware/auth.js';
 import { uploadBrandAsset, uploadAndroidApk } from '../middleware/upload.js';
@@ -15,6 +16,7 @@ const router = express.Router();
 router.get('/public', getPublicSettings);
 router.get('/', protect, authorize(ROLES.SUPER_ADMIN), getSettings);
 router.put('/', protect, authorize(ROLES.SUPER_ADMIN), updateSettings);
+router.post('/test-email', protect, authorize(ROLES.SUPER_ADMIN), sendTestEmail);
 router.post(
   '/upload-brand',
   protect,

@@ -83,7 +83,9 @@ async function main() {
     console.log('Created category: Today\'s News');
   }
 
-  const combinedTitle = usedFallback ? 'Latest News Photos' : `Today's News — ${labelDate}`;
+  const combinedTitle = usedFallback
+    ? 'சமீபத்திய செய்திப் புகைப்படங்கள்'
+    : `இன்றைய செய்தி — ${labelDate}`;
   const combinedSlug = usedFallback ? 'latest-news-photos' : `todays-news-${labelDate}`;
   let combined = await Album.findOne({ slug: combinedSlug });
   if (!combined) {

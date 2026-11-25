@@ -170,24 +170,62 @@ export const getLatest = async (req, res, next) => {
     const sort =
       by === 'updated' ? { updatedAt: -1, publishedAt: -1 } : { publishedAt: -1, updatedAt: -1 };
 
-    let articles = await Article.find(query)
-      .populate(populateFields)
-      .sort(sort)
-      .limit(limit)
-      .select('title slug excerpt featuredImage imageAlt category author publishedAt updatedAt')
-      .lean();
+    const articleSelect =
+      'title slug excerpt featuredImage imageAlt category author publishedAt updatedAt';
 
-    // Fallback: if "updated" window is empty, return newest published
-    if (!articles.length && by === 'updated') {
-      articles = await Article.find(getPublishedQuery())
+    const fetchArticles = (q, s) =>
+      Article.find(q)
         .populate(populateFields)
-        .sort({ publishedAt: -1, updatedAt: -1 })
+        .sort(s)
         .limit(limit)
-        .select('title slug excerpt featuredImage imageAlt category author publishedAt updatedAt')
+        .select(articleSelect)
         .lean();
+
+    let articles = await fetchArticles(query, sort);
+    let usedDays = days;
+    let fallback = false;
+
+    // Fallback: empty "updated" window → newest published
+    if (!articles.length && by === 'updated') {
+      articles = await fetchArticles(getPublishedQuery(), {
+        publishedAt: -1,
+        updatedAt: -1,
+      });
+      fallback = true;
+      usedDays = 0;
     }
 
-    res.json({ success: true, data: articles, meta: { by, days } });
+    // Fallback: empty today/N-day window → last 7 days, then any latest
+    if (!articles.length && by === 'published' && days > 0) {
+      if (days < 7) {
+        const weekSince = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+        articles = await fetchArticles(
+          {
+            ...getPublishedQuery(),
+            publishedAt: { $gte: weekSince, $lte: now },
+          },
+          { publishedAt: -1, updatedAt: -1 }
+        );
+        if (articles.length) {
+          usedDays = 7;
+          fallback = true;
+        }
+      }
+      if (!articles.length) {
+        articles = await fetchArticles(getPublishedQuery(), {
+          publishedAt: -1,
+          updatedAt: -1,
+        });
+        usedDays = 0;
+        fallback = true;
+      }
+    }
+
+    res.json({
+      success: true,
+      data: articles,
+      meta: { by, days: usedDays, requestedDays: days, fallback },
+    });
   } catch (error) {
     next(error);
   }
@@ -292,7 +330,45 @@ export const getByDistrict = async (req, res, next) => {
   try {
     const { page, limit, skip } = paginate(req.query.page, req.query.limit);
     const Category = (await import('../models/Category.js')).default;
-    const district = await Category.findOne({ slug: req.params.district, isDistrict: true });
+    const slug = String(req.params.district || '').toLowerCase();
+
+    // அனைத்தும் — news from every district (Ariyalur, Chennai, …) + district category
+    if (slug === 'all') {
+      const [districtCats, districtCategory] = await Promise.all([
+        Category.find({ isDistrict: true, status: 'active' }).select('_id').lean(),
+        Category.findOne({ slug: 'district', isDistrict: { $ne: true } }).select('_id').lean(),
+      ]);
+      const districtIds = districtCats.map((d) => d._id);
+      const or = [];
+      if (districtIds.length) or.push({ district: { $in: districtIds } });
+      if (districtCategory?._id) or.push({ category: districtCategory._id });
+      if (!or.length) {
+        return res.json({
+          success: true,
+          district: { slug: 'all', name: 'All Districts', nameTamil: 'அனைத்து மாவட்டம்' },
+          data: [],
+          pagination: { page, limit, total: 0, pages: 0 },
+        });
+      }
+      const query = { ...getPublishedQuery(), $or: or };
+      const [articles, total] = await Promise.all([
+        Article.find(query)
+          .populate(populateFields)
+          .sort({ publishedAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .lean(),
+        Article.countDocuments(query),
+      ]);
+      return res.json({
+        success: true,
+        district: { slug: 'all', name: 'All Districts', nameTamil: 'அனைத்து மாவட்டம்' },
+        data: articles,
+        pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+      });
+    }
+
+    const district = await Category.findOne({ slug, isDistrict: true });
 
     if (!district) {
       return res.status(404).json({ success: false, message: 'District not found' });

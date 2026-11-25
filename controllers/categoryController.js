@@ -11,6 +11,12 @@ export const getCategories = async (req, res, next) => {
       query.status = query.status || 'active';
     }
     if (req.query.header === 'false') query.showInHeader = false;
+    if (req.query.homepage === 'true') {
+      query.showOnHomepage = { $ne: false };
+      query.isDistrict = false;
+      query.status = query.status || 'active';
+    }
+    if (req.query.homepage === 'false') query.showOnHomepage = false;
 
     const categories = await Category.find(query).sort({ order: 1, nameTamil: 1 }).lean();
     res.json({ success: true, data: categories });

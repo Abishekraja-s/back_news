@@ -58,7 +58,7 @@ export const getPublicProducts = async (req, res, next) => {
     const total = await MarketplaceProduct.countDocuments(filter);
     const products = await MarketplaceProduct.find(filter)
       .populate('seller', 'name businessName city phone')
-      .sort({ approvedAt: -1, createdAt: -1 })
+      .sort({ updatedAt: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
       .lean();
@@ -91,14 +91,14 @@ export const getPublicProduct = async (req, res, next) => {
   }
 };
 
-/** For Explore widget — latest approved */
+/** For Explore widget — recently updated approved */
 export const getHubProducts = async (req, res, next) => {
   try {
     const limit = Math.min(10, parseInt(req.query.limit, 10) || 3);
     const products = await MarketplaceProduct.find({
       status: MARKETPLACE_PRODUCT_STATUS.APPROVED,
     })
-      .sort({ approvedAt: -1, createdAt: -1 })
+      .sort({ updatedAt: -1 })
       .limit(limit)
       .lean();
 

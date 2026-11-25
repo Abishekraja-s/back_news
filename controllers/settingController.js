@@ -3,6 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import Setting from '../models/Setting.js';
 import { optimizeBrandMp4 } from '../utils/brandVideoOptimizer.js';
+import { formatSmtpError, getMailStatus, sendMail } from '../utils/mail.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -157,9 +158,35 @@ const deleteBrandFile = (asset) => {
 export const getSettings = async (req, res, next) => {
   try {
     const settings = await Setting.find();
-    res.json({ success: true, data: buildSettingsResult(settings) });
+    const data = buildSettingsResult(settings);
+    data.mailStatus = await getMailStatus();
+    res.json({ success: true, data });
   } catch (error) {
     next(error);
+  }
+};
+
+/** Admin: verify Resend/Brevo/SMTP with a one-off message */
+export const sendTestEmail = async (req, res, next) => {
+  try {
+    const to = String(req.body?.to || '').trim().toLowerCase();
+    if (!to || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) {
+      return res.status(400).json({ success: false, message: 'Enter a valid test email address.' });
+    }
+
+    await sendMail({
+      to,
+      subject: 'Test email — The Great India News',
+      text: 'This is a test email from Admin → Settings. Mail is working.',
+      html: '<p>This is a <strong>test email</strong> from Admin → Settings.</p><p>Mail is working.</p>',
+    });
+
+    res.json({ success: true, message: `Test email sent to ${to}` });
+  } catch (error) {
+    return res.status(400).json({
+      success: false,
+      message: formatSmtpError(error),
+    });
   }
 };
 

@@ -13,6 +13,8 @@ const categorySchema = new mongoose.Schema(
     order: { type: Number, default: 0 },
     /** When true, category appears in site header / mobile menu nav */
     showInHeader: { type: Boolean, default: true },
+    /** When true, category section appears on homepage */
+    showOnHomepage: { type: Boolean, default: true },
     status: { type: String, enum: ['active', 'inactive'], default: 'active' },
     seoTitle: { type: String, default: '' },
     metaDescription: { type: String, default: '' },

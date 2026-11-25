@@ -1098,11 +1098,12 @@ export const getPublicProfiles = async (req, res, next) => {
       ]);
     }
 
-    let sort = { isFeatured: -1, createdAt: -1 };
-    if (req.query.sort === 'latest') sort = { createdAt: -1 };
+    let sort = { updatedAt: -1 };
+    if (req.query.sort === 'latest') sort = { updatedAt: -1 };
+    if (req.query.sort === 'newest') sort = { createdAt: -1 };
     if (req.query.sort === 'age_asc') sort = { age: 1 };
     if (req.query.sort === 'age_desc') sort = { age: -1 };
-    if (req.query.sort === 'featured') sort = { isFeatured: -1, createdAt: -1 };
+    if (req.query.sort === 'featured') sort = { isFeatured: -1, updatedAt: -1 };
 
     const [items, total] = await Promise.all([
       MatrimonyProfile.find(filter).sort(sort).skip(skip).limit(limit).lean(),
@@ -1130,7 +1131,7 @@ export const getHubProfiles = async (req, res, next) => {
     }
     const limit = Math.min(parseInt(req.query.limit, 10) || 3, 12);
     const items = await MatrimonyProfile.find(publicFilter())
-      .sort({ isFeatured: -1, createdAt: -1 })
+      .sort({ updatedAt: -1 })
       .limit(limit)
       .lean();
     res.json({

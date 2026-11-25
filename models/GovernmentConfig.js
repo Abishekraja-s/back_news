@@ -56,6 +56,8 @@ const governmentConfigSchema = new mongoose.Schema(
     preferredLanguage: { type: String, enum: GOV_LANGUAGES, default: 'both' },
     /** One-time flag: upgraded legacy en → both for Tamil homepage content */
     languageMigratedToBoth: { type: Boolean, default: false },
+    /** One-time: private news-site notifications soft-hidden (official .gov.in only) */
+    privateSitesHiddenAt: { type: Date, default: null },
     lastFetchAt: { type: Date },
     lastFetchStatus: { type: String, default: '' },
     lastFetchError: { type: String, default: '' },

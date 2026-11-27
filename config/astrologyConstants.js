@@ -107,14 +107,22 @@ export const ASTROLOGY_NAKSHATRAS = [
 ];
 
 export const ASTROLOGY_PROVIDERS = [
-  { value: 'free', label: 'Free Daily Horoscope (no API key)' },
+  {
+    value: 'free',
+    label: 'Free bilingual (Namma Calendar Tamil + English sites, no API key)',
+  },
   { value: 'astrologyapi', label: 'AstrologyAPI.com' },
   { value: 'custom', label: 'Custom / Generic HTTP API' },
 ];
 
+/** English daily horoscope (fallback when non-empty) */
 export const FREE_HOROSCOPE_BASE_URL = 'https://ohmanda.com/api/horoscope';
 
+/** Tamil + English rasi palan + Chennai panchangam (public JSON, no key) */
+export const NAMMA_CALENDAR_FEED_URL = 'https://nammacalendar.com/data/widget/feed.json';
+
 export const DEFAULT_TIMEZONE = 'Asia/Kolkata';
+/** Nightly ~12:05 AM IST — catches “today” after midnight */
 export const DEFAULT_SYNC_TIME = '00:05';
 
 export const findRasiByAlias = (value = '') => {

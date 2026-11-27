@@ -11,6 +11,8 @@ import {
   dateInTimezone,
   formatDisplayDate,
   getNextSyncDate,
+  sanitizePublicPrediction,
+  ensureTodayBilingualHoroscopes,
   ASTROLOGY_RASIS,
   ASTROLOGY_NAKSHATRAS,
 } from '../services/astrologyService.js';
@@ -34,7 +36,7 @@ export const getAdminConfig = async (req, res, next) => {
       success: true,
       data: toPublicConfig(config),
       providers: [
-        { value: 'free', label: 'Free Daily Horoscope (no API key)' },
+        { value: 'free', label: 'Free bilingual — Tamil + English (Namma, auto daily)' },
         { value: 'astrologyapi', label: 'AstrologyAPI.com' },
         { value: 'custom', label: 'Custom / Generic HTTP API' },
       ],
@@ -209,6 +211,14 @@ export const getPublicToday = async (req, res, next) => {
   try {
     const config = await getOrCreateAstrologyConfig();
     const tz = config.timezone || DEFAULT_TIMEZONE;
+    // Auto-heal empty / Western-only days so cards never stay blank
+    if (!req.query.date) {
+      try {
+        await ensureTodayBilingualHoroscopes('public');
+      } catch (err) {
+        console.warn('[Astrology] public ensure failed:', err.message);
+      }
+    }
     let date = req.query.date || dateInTimezone(tz);
 
     let items = await DailyHoroscope.find({ date, status: 'active' }).lean();
@@ -223,8 +233,9 @@ export const getPublicToday = async (req, res, next) => {
     const byRasi = Object.fromEntries(items.map((i) => [i.rasi, i]));
     const rasis = ASTROLOGY_RASIS.map((r) => {
       const row = byRasi[r.slug];
-      const previewTa = row?.predictionTamil ? String(row.predictionTamil).slice(0, 140) : '';
-      const previewEn = row?.prediction ? String(row.prediction).slice(0, 140) : '';
+      const cleaned = sanitizePublicPrediction(row?.predictionTamil, row?.prediction);
+      const previewTa = cleaned.tamil ? cleaned.tamil.slice(0, 200) : '';
+      const previewEn = cleaned.english ? cleaned.english.slice(0, 180) : '';
       return {
         slug: r.slug,
         rasiTamil: r.tamil,
@@ -282,6 +293,13 @@ export const getPublicRasi = async (req, res, next) => {
 
     const config = await getOrCreateAstrologyConfig();
     const tz = config.timezone || DEFAULT_TIMEZONE;
+    if (!req.query.date) {
+      try {
+        await ensureTodayBilingualHoroscopes('public');
+      } catch (err) {
+        console.warn('[Astrology] public rasi ensure failed:', err.message);
+      }
+    }
     let date = req.query.date || dateInTimezone(tz);
 
     let item = await DailyHoroscope.findOne({ date, rasi: meta.slug, status: 'active' }).lean();
@@ -299,35 +317,48 @@ export const getPublicRasi = async (req, res, next) => {
         rasiTamil: meta.tamil,
         rasiEnglish: meta.english,
         horoscope: item
-          ? {
-              prediction: item.prediction,
-              predictionTamil: item.predictionTamil,
-              career: item.career,
-              careerTamil: item.careerTamil,
-              business: item.business,
-              businessTamil: item.businessTamil,
-              finance: item.finance,
-              financeTamil: item.financeTamil,
-              love: item.love,
-              loveTamil: item.loveTamil,
-              family: item.family,
-              familyTamil: item.familyTamil,
-              health: item.health,
-              healthTamil: item.healthTamil,
-              education: item.education,
-              educationTamil: item.educationTamil,
-              luckyNumber: item.luckyNumber,
-              luckyColor: item.luckyColor,
-              luckyColorTamil: item.luckyColorTamil,
-              luckyTime: item.luckyTime,
-              advice: item.advice,
-              adviceTamil: item.adviceTamil,
-              compatibility: item.compatibility,
-              compatibilityTamil: item.compatibilityTamil,
-              nakshatraTamil: item.nakshatraTamil,
-              nakshatraEnglish: item.nakshatraEnglish,
-              updatedAt: item.updatedAt,
-            }
+          ? (() => {
+              const main = sanitizePublicPrediction(item.predictionTamil, item.prediction);
+              const cleanPair = (ta, en) => sanitizePublicPrediction(ta, en);
+              const advice = cleanPair(item.adviceTamil, item.advice);
+              const career = cleanPair(item.careerTamil, item.career);
+              const business = cleanPair(item.businessTamil, item.business);
+              const finance = cleanPair(item.financeTamil, item.finance);
+              const love = cleanPair(item.loveTamil, item.love);
+              const family = cleanPair(item.familyTamil, item.family);
+              const health = cleanPair(item.healthTamil, item.health);
+              const education = cleanPair(item.educationTamil, item.education);
+              const compatibility = cleanPair(item.compatibilityTamil, item.compatibility);
+              return {
+                prediction: main.english,
+                predictionTamil: main.tamil,
+                career: career.english,
+                careerTamil: career.tamil,
+                business: business.english,
+                businessTamil: business.tamil,
+                finance: finance.english,
+                financeTamil: finance.tamil,
+                love: love.english,
+                loveTamil: love.tamil,
+                family: family.english,
+                familyTamil: family.tamil,
+                health: health.english,
+                healthTamil: health.tamil,
+                education: education.english,
+                educationTamil: education.tamil,
+                luckyNumber: item.luckyNumber,
+                luckyColor: item.luckyColor,
+                luckyColorTamil: item.luckyColorTamil,
+                luckyTime: item.luckyTime,
+                advice: advice.english,
+                adviceTamil: advice.tamil,
+                compatibility: compatibility.english,
+                compatibilityTamil: compatibility.tamil,
+                nakshatraTamil: item.nakshatraTamil,
+                nakshatraEnglish: item.nakshatraEnglish,
+                updatedAt: item.updatedAt,
+              };
+            })()
           : null,
       },
     });

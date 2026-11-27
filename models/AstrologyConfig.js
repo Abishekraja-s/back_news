@@ -5,7 +5,11 @@ const astrologyConfigSchema = new mongoose.Schema(
   {
     key: { type: String, default: 'default', unique: true },
     apiProvider: { type: String, default: 'free', trim: true },
-    apiBaseUrl: { type: String, default: 'https://ohmanda.com/api/horoscope', trim: true },
+    apiBaseUrl: {
+      type: String,
+      default: 'https://nammacalendar.com/data/widget/feed.json',
+      trim: true,
+    },
     /** Encrypted at rest when stored via controller helpers */
     apiKeyEnc: { type: String, default: '' },
     apiSecretEnc: { type: String, default: '' },

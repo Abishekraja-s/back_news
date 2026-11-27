@@ -8,6 +8,7 @@ import {
   DEFAULT_TIMEZONE,
   DEFAULT_SYNC_TIME,
   FREE_HOROSCOPE_BASE_URL,
+  NAMMA_CALENDAR_FEED_URL,
   findRasiByAlias,
 } from '../config/astrologyConstants.js';
 import { decryptSecret, encryptSecret, isMaskedSecret } from '../utils/astrologyCrypto.js';
@@ -16,6 +17,9 @@ import { enrichHoroscopeWithTamil } from './astrologyTranslateService.js';
 
 const REQUEST_TIMEOUT_MS = 25_000;
 const MAX_RETRIES = 2;
+
+/** Cache Namma feed within one sync run */
+let nammaFeedCache = { at: 0, json: null };
 
 const pick = (obj, keys) => {
   for (const k of keys) {
@@ -33,6 +37,7 @@ const pick = (obj, keys) => {
 const hasContent = (record) =>
   Boolean(
     record.prediction
+      || record.predictionTamil
       || record.career
       || record.business
       || record.finance
@@ -44,7 +49,33 @@ const hasContent = (record) =>
       || record.luckyColor
       || record.luckyTime
       || record.advice
+      || record.adviceTamil
   );
+
+const hasTamilScript = (text = '') => /[\u0B80-\u0BFF]/.test(String(text || ''));
+
+/** Western-astrology fluff from some EN APIs — do not use for Tamil rasipalan */
+export const looksLikeWesternHoroscope = (text = '') =>
+  /\b(full moon|new moon|mercury retrograde|pluto|uranus|neptune|sagittarius sun|gemini full|dearest (aries|taurus|gemini|cancer|leo|virgo|libra|scorpio|sagittarius|capricorn|aquarius|pisces)|rising sign|houses?\b|transit|mars debuts)\b/i.test(
+    String(text)
+  );
+
+/** Proper bilingual rasipalan: Tamil present (required) */
+export const isQualityHoroscope = (row = {}) => {
+  const ta = String(row.predictionTamil || '').trim();
+  return hasTamilScript(ta) && ta.length >= 20;
+};
+
+/** How many of today's 12 rasis have usable Tamil+English content */
+export const countQualityHoroscopesToday = async (tz = DEFAULT_TIMEZONE) => {
+  const date = dateInTimezone(tz);
+  const rows = await DailyHoroscope.find({ date, status: 'active' })
+    .select('prediction predictionTamil')
+    .lean();
+  return rows.filter((row) => isQualityHoroscope(row)).length;
+};
+
+let publicEnsureSyncPromise = null;
 
 /** Calendar date YYYY-MM-DD in a timezone */
 export const dateInTimezone = (tz = DEFAULT_TIMEZONE, date = new Date()) => {
@@ -398,15 +429,216 @@ const normalizePanchang = (payload, config, date) => {
 
 const englishSignForProvider = (rasi) => rasi.english.toLowerCase();
 
-/** Free provider — ohmanda.com (no API key) */
-const fetchRasiFromFreeApi = async (rasi, date) => {
-  const sign = englishSignForProvider(rasi);
-  const url = `${FREE_HOROSCOPE_BASE_URL}/${encodeURIComponent(sign)}`;
-  const { json, status } = await fetchJson(url, {
+const joinParts = (...parts) =>
+  parts
+    .map((p) => String(p || '').trim())
+    .filter(Boolean)
+    .join('. ')
+    .replace(/\.\s*\./g, '.')
+    .trim();
+
+/** Public Tamil calendar feed — bilingual rasi palan + Chennai panchang */
+const fetchNammaFeed = async () => {
+  const now = Date.now();
+  if (nammaFeedCache.json && now - nammaFeedCache.at < 10 * 60 * 1000) {
+    return nammaFeedCache.json;
+  }
+  const { json } = await fetchJson(NAMMA_CALENDAR_FEED_URL, {
     method: 'GET',
-    headers: { Accept: 'application/json' },
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': 'GreatIndiaNewsAstrology/1.0',
+    },
   });
-  return { record: normalizeHoroscopeFields(json, rasi, date, 'free'), status };
+  nammaFeedCache = { at: now, json };
+  return json;
+};
+
+const nammaItemForRasi = (feed, rasi) => {
+  const list = Array.isArray(feed?.rasiPalan) ? feed.rasiPalan : [];
+  const slug = String(rasi.slug || '').toLowerCase();
+  return (
+    list.find((item) => String(item.slug || '').toLowerCase() === slug)
+    || list.find((item) => String(item.key || '').toLowerCase() === slug)
+    || list.find((item) => String(item.nameTa || '') === rasi.tamil)
+    || list.find((item) => findRasiByAlias(item.slug || item.key || item.nameEn)?.slug === rasi.slug)
+    || null
+  );
+};
+
+/** Trim and ensure a single Tamil/English sentence ending */
+const asSentence = (text = '') => {
+  const cleaned = String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[.。…]+$/u, '')
+    .trim();
+  if (!cleaned) return '';
+  return `${cleaned}.`;
+};
+
+const capitalizeEn = (text = '') => {
+  const t = String(text || '').trim();
+  if (!t) return '';
+  return t.charAt(0).toUpperCase() + t.slice(1);
+};
+
+/**
+ * Proper Tamil rasipalan paragraph from Namma fields.
+ * Example: "இன்று மேஷம் ராசிக்கு நல்ல நாள். முயற்சி எடுக்க ஏற்ற நாள். உகந்தவை: சிறு பயணம்."
+ */
+const buildTamilPrediction = (item, rasi) => {
+  const verdict = String(item.verdictTa || '').trim().replace(/[.。…]+$/u, '');
+  const focus = String(item.focusTa || '').trim();
+  const suits = String(item.suitsTa || '').trim().replace(/[.。…]+$/u, '');
+  const parts = [];
+  if (verdict) parts.push(`இன்று ${rasi.tamil} ராசிக்கு ${verdict}.`);
+  if (focus) parts.push(asSentence(focus));
+  if (suits) parts.push(`உகந்தவை: ${suits}.`);
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+};
+
+/**
+ * Proper English companion sentence (Indian rasipalan tone — not Western moon/planet fluff).
+ */
+const buildEnglishPrediction = (item, rasi) => {
+  const verdict = String(item.verdictEn || '').trim().replace(/[.。…]+$/u, '');
+  const focus = String(item.focusEn || '').trim();
+  const suits = String(item.suitsEn || '').trim().replace(/[.。…]+$/u, '');
+  const parts = [];
+  if (verdict) parts.push(`Today for ${rasi.english}: ${verdict}.`);
+  if (focus) parts.push(asSentence(capitalizeEn(focus)));
+  if (suits) parts.push(`Favours: ${asSentence(capitalizeEn(suits)).replace(/\.$/, '')}.`);
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+};
+
+/** Prefer Tamil; drop Western English fluff so cards show proper sentences */
+export const sanitizePublicPrediction = (ta = '', en = '') => {
+  const tamil = String(ta || '').trim();
+  let english = String(en || '').trim();
+  if (english && looksLikeWesternHoroscope(english)) {
+    english = '';
+  }
+  return { tamil, english };
+};
+
+const recordFromNammaItem = (item, rasi, date) => {
+  const predictionTamil = buildTamilPrediction(item, rasi);
+  const predictionEn = buildEnglishPrediction(item, rasi);
+  const adviceEn = String(item.suitsEn || '').trim();
+  const adviceTa = String(item.suitsTa || '').trim();
+  return {
+    date,
+    rasi: rasi.slug,
+    rasiTamil: rasi.tamil,
+    rasiEnglish: rasi.english,
+    prediction: predictionEn || predictionTamil,
+    predictionTamil: predictionTamil || predictionEn,
+    // Clear old Western API leftovers so only today's proper sentences show
+    career: '',
+    careerTamil: '',
+    business: '',
+    businessTamil: '',
+    finance: '',
+    financeTamil: '',
+    love: '',
+    loveTamil: '',
+    family: '',
+    familyTamil: '',
+    health: '',
+    healthTamil: '',
+    education: '',
+    educationTamil: '',
+    advice: adviceEn,
+    adviceTamil: adviceTa,
+    compatibility: '',
+    compatibilityTamil: '',
+    luckyNumber: '',
+    luckyColor: '',
+    luckyColorTamil: '',
+    luckyTime: '',
+    apiProvider: 'namma+free',
+    status: 'active',
+    rawSnapshot: { namma: item },
+  };
+};
+
+const panchangFromNammaCity = (feed, config, date) => {
+  const city = feed?.cities?.chennai || feed?.cities?.bengaluru;
+  if (!city) return null;
+  const nakRaw = city.nakshatram?.ta || city.nakshatram?.en || '';
+  const nak = normalizeNakshatra(nakRaw);
+  return {
+    date: city.date || date,
+    locationLabel: `${city.nameEn || config.city}, ${config.state}, ${config.country}`,
+    city: city.nameEn || config.city,
+    state: config.state,
+    country: config.country,
+    timezone: city.live?.tz || config.timezone || DEFAULT_TIMEZONE,
+    tithi: city.thithi?.untilTa || city.thithi?.ta || '',
+    nakshatra: nak.slug || nakRaw,
+    nakshatraTamil: city.nakshatram?.ta || nak.tamil,
+    nakshatraEnglish: city.nakshatram?.en || nak.english,
+    sunrise: city.sunrise?.en || city.sunrise?.ta || '',
+    sunset: city.sunset?.en || city.sunset?.ta || '',
+    rahuKalam: city.rahuKalam?.en || city.rahuKalam?.ta || '',
+    yamagandam: city.yamagandam?.en || city.yamagandam?.ta || '',
+    kuligai: city.kuligai?.en || city.kuligai?.ta || '',
+    abhijitMuhurtham: city.nallaNeram?.en || city.nallaNeram?.ta || '',
+    tamilMonth: city.tamilDate?.monthTa || '',
+    tamilYear: city.tamilDate?.yearTa || '',
+    apiProvider: 'namma',
+    status: 'active',
+    rawSnapshot: { nammaCity: city },
+  };
+};
+
+/** Optional English long-form from ohmanda (often empty — never overwrite good Namma text) */
+const fetchEnglishFromOhmanda = async (rasi) => {
+  try {
+    const sign = englishSignForProvider(rasi);
+    const url = `${FREE_HOROSCOPE_BASE_URL}/${encodeURIComponent(sign)}`;
+    const { json } = await fetchJson(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    const text = String(json?.horoscope || json?.description || json?.prediction || '').trim();
+    return text;
+  } catch {
+    return '';
+  }
+};
+
+/**
+ * Free bilingual provider:
+ * 1) Namma Calendar — Tamil + English (primary, Chennai Vakya)
+ * 2) Ohmanda — longer English when available
+ * 3) Gemini/MyMemory — only fills missing Tamil fields
+ */
+const fetchRasiFromFreeApi = async (rasi, date) => {
+  const feed = await fetchNammaFeed();
+  const item = nammaItemForRasi(feed, rasi);
+  if (!item) {
+    const err = new Error(`Namma Calendar missing rasi ${rasi.slug}`);
+    err.statusCode = 502;
+    throw err;
+  }
+
+  const record = recordFromNammaItem(item, rasi, date);
+
+  // Optional English enrichment — only if Namma EN is thin and source is not Western fluff
+  const englishExtra = await fetchEnglishFromOhmanda(rasi);
+  if (
+    englishExtra
+    && !looksLikeWesternHoroscope(englishExtra)
+    && String(record.prediction || '').length < 80
+    && englishExtra.length > 40
+  ) {
+    record.prediction = englishExtra;
+    record.rawSnapshot = { ...(record.rawSnapshot || {}), ohmanda: { horoscope: englishExtra } };
+  }
+
+  return { record, status: 200, feed };
 };
 
 const fetchRasiFromAstrologyApi = async (creds, rasi, date) => {
@@ -421,13 +653,62 @@ const fetchRasiFromAstrologyApi = async (creds, rasi, date) => {
 };
 
 const fetchOneRasi = async (creds, config, rasi, date) => {
+  let result;
   if (creds.apiProvider === 'free') {
-    return fetchRasiFromFreeApi(rasi, date);
+    result = await fetchRasiFromFreeApi(rasi, date);
+  } else if (creds.apiProvider === 'astrologyapi') {
+    result = await fetchRasiFromAstrologyApi(creds, rasi, date);
+  } else {
+    result = await fetchRasiFromCustomApi(creds, config, rasi, date);
   }
-  if (creds.apiProvider === 'astrologyapi') {
-    return fetchRasiFromAstrologyApi(creds, rasi, date);
+
+  // Always prefer Namma bilingual when provider returned empty / Western-only English
+  const rec = result?.record;
+  const needsNamma =
+    !rec
+    || !hasTamilScript(rec.predictionTamil)
+    || looksLikeWesternHoroscope(rec.prediction || '');
+  if (needsNamma && creds.apiProvider !== 'free') {
+    try {
+      const free = await fetchRasiFromFreeApi(rasi, date);
+      if (free?.record && hasTamilScript(free.record.predictionTamil)) {
+        return free;
+      }
+    } catch {
+      /* keep original */
+    }
   }
-  return fetchRasiFromCustomApi(creds, config, rasi, date);
+  return result;
+};
+
+/**
+ * If today's saved rasipalan is missing or Western-only, sync from Namma now.
+ * Safe to call from public pages (single-flight lock).
+ */
+export const ensureTodayBilingualHoroscopes = async (trigger = 'public') => {
+  const config = await getOrCreateAstrologyConfig();
+  const tz = config.timezone || DEFAULT_TIMEZONE;
+  const quality = await countQualityHoroscopesToday(tz);
+  if (quality >= 12) {
+    return { skipped: true, reason: 'quality-ok', quality };
+  }
+  if (publicEnsureSyncPromise) {
+    return publicEnsureSyncPromise;
+  }
+  publicEnsureSyncPromise = (async () => {
+    try {
+      // Force free bilingual provider for healing empty/Western data
+      if (config.apiProvider !== 'astrologyapi') {
+        config.apiProvider = 'free';
+        config.autoSync = true;
+        await config.save();
+      }
+      return await syncAstrologyNow(trigger);
+    } finally {
+      publicEnsureSyncPromise = null;
+    }
+  })();
+  return publicEnsureSyncPromise;
 };
 
 const fetchRasiFromCustomApi = async (creds, config, rasi, date) => {
@@ -487,6 +768,13 @@ const fetchAllRasisBulk = async (creds, config, date) => {
 
 const fetchPanchang = async (creds, config, date) => {
   if (creds.apiProvider === 'free') {
+    try {
+      const feed = await fetchNammaFeed();
+      const record = panchangFromNammaCity(feed, config, date);
+      if (record) return { record, status: 200 };
+    } catch {
+      return null;
+    }
     return null;
   }
   if (creds.apiProvider === 'astrologyapi') {
@@ -659,10 +947,16 @@ export const syncAstrologyNow = async (trigger = 'manual') => {
     }
 
     for (const record of toUpsert) {
-      try {
-        await enrichHoroscopeWithTamil(record);
-      } catch (err) {
-        errors.push(`${record.rasi}: tamil translate — ${err.message}`);
+      // Namma already ships Tamil — only translate when Tamil fields are still missing
+      const needsTamil =
+        !String(record.predictionTamil || '').trim()
+        || (/[A-Za-z]{12,}/.test(record.predictionTamil) && !/[\u0B80-\u0BFF]/.test(record.predictionTamil));
+      if (needsTamil) {
+        try {
+          await enrichHoroscopeWithTamil(record);
+        } catch (err) {
+          errors.push(`${record.rasi}: tamil translate — ${err.message}`);
+        }
       }
       await DailyHoroscope.findOneAndUpdate(
         { date: record.date, rasi: record.rasi },

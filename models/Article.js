@@ -85,6 +85,7 @@ articleSchema.index({ tags: 1 });
 articleSchema.index({ views: -1 });
 articleSchema.index({ isFeatured: 1, status: 1 });
 articleSchema.index({ isMustWatch: 1, status: 1, publishedAt: -1 });
+articleSchema.index({ isBreaking: 1, status: 1, publishedAt: -1 });
 articleSchema.index(
   { title: 'text', excerpt: 'text', content: 'text', tags: 'text' },
   { weights: { title: 10, excerpt: 5, tags: 3, content: 1 } }

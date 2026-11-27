@@ -3,7 +3,7 @@ import Article from '../models/Article.js';
 import { ARTICLE_STATUS } from '../config/constants.js';
 import { ingestFeedSource, runAllRssIngest } from '../services/rssIngestService.js';
 import { invalidateRssCache } from '../services/rssFeedService.js';
-import { paginate } from '../utils/helpers.js';
+import { paginate, generateSlug } from '../utils/helpers.js';
 
 const populateSource = [
   { path: 'category', select: 'name nameTamil slug' },
@@ -207,6 +207,8 @@ export const publishRssArticle = async (req, res, next) => {
     if (!article) {
       return res.status(404).json({ success: false, message: 'RSS article not found' });
     }
+    // Keep slug in sync with current title before going live
+    article.slug = await generateSlug(article.title, article._id);
     article.status = ARTICLE_STATUS.PUBLISHED;
     if (!article.publishedAt) article.publishedAt = new Date();
     await article.save();
@@ -223,20 +225,48 @@ export const bulkPublishRssArticles = async (req, res, next) => {
     if (!ids.length) {
       return res.status(400).json({ success: false, message: 'No article ids provided' });
     }
-    const result = await Article.updateMany(
-      { _id: { $in: ids }, importSource: 'rss' },
-      {
-        $set: {
-          status: ARTICLE_STATUS.PUBLISHED,
-          publishedAt: new Date(),
-        },
-      }
-    );
+    const articles = await Article.find({ _id: { $in: ids }, importSource: 'rss' });
+    let modified = 0;
+    for (const article of articles) {
+      article.slug = await generateSlug(article.title, article._id);
+      article.status = ARTICLE_STATUS.PUBLISHED;
+      if (!article.publishedAt) article.publishedAt = new Date();
+      await article.save();
+      modified += 1;
+    }
     invalidateRssCache();
     res.json({
       success: true,
-      message: `Published ${result.modifiedCount} articles`,
-      data: { modified: result.modifiedCount },
+      message: `Published ${modified} articles`,
+      data: { modified },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** Refresh URL slugs from current titles for selected RSS imports */
+export const refreshRssArticleSlugs = async (req, res, next) => {
+  try {
+    const ids = Array.isArray(req.body.ids) ? req.body.ids.filter(Boolean) : [];
+    if (!ids.length) {
+      return res.status(400).json({ success: false, message: 'No article ids provided' });
+    }
+    const articles = await Article.find({ _id: { $in: ids }, importSource: 'rss' });
+    let updated = 0;
+    for (const article of articles) {
+      const nextSlug = await generateSlug(article.title, article._id);
+      if (article.slug !== nextSlug) {
+        article.slug = nextSlug;
+        await article.save();
+        updated += 1;
+      }
+    }
+    if (updated) invalidateRssCache();
+    res.json({
+      success: true,
+      message: `Updated ${updated} slug(s) from titles`,
+      data: { updated, checked: articles.length },
     });
   } catch (error) {
     next(error);
@@ -274,35 +304,72 @@ export const bulkDeleteRssArticles = async (req, res, next) => {
   }
 };
 
+/** Parse YYYY-MM-DD as local calendar day (avoids UTC offset misses). */
+const parseLocalDay = (ymd, endOfDay = false) => {
+  const m = String(ymd || '')
+    .trim()
+    .match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]) - 1;
+  const d = Number(m[3]);
+  if ([y, mo, d].some((n) => Number.isNaN(n))) return null;
+  const dt = endOfDay
+    ? new Date(y, mo, d, 23, 59, 59, 999)
+    : new Date(y, mo, d, 0, 0, 0, 0);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+};
+
 const buildImportDateFilter = (from, to) => {
   const createdAt = {};
   if (from) {
-    const start = new Date(`${String(from).slice(0, 10)}T00:00:00.000`);
-    if (!Number.isNaN(start.getTime())) createdAt.$gte = start;
+    const start = parseLocalDay(from, false);
+    if (start) createdAt.$gte = start;
   }
   if (to) {
-    const end = new Date(`${String(to).slice(0, 10)}T23:59:59.999`);
-    if (!Number.isNaN(end.getTime())) createdAt.$lte = end;
+    const end = parseLocalDay(to, true);
+    if (end) createdAt.$lte = end;
   }
   return Object.keys(createdAt).length ? { createdAt } : null;
 };
 
+/** Large RSS imports (thousands) — delete in batches so proxies don't time out. */
+const deleteRssArticlesBatched = async (filter) => {
+  const BATCH = 500;
+  let deleted = 0;
+  for (;;) {
+    const batch = await Article.find(filter).select('_id').limit(BATCH).lean();
+    if (!batch.length) break;
+    const result = await Article.deleteMany({
+      _id: { $in: batch.map((doc) => doc._id) },
+      importSource: 'rss',
+    });
+    deleted += result.deletedCount || 0;
+    if (batch.length < BATCH) break;
+  }
+  return deleted;
+};
+
 export const deleteRssArticlesByDate = async (req, res, next) => {
   try {
-    const { from, to, status, dryRun } = req.body || {};
-    if (!from && !to) {
+    const { from, to, status, dryRun, all } = req.body || {};
+    const deleteAll = Boolean(all);
+
+    if (!deleteAll && !from && !to) {
       return res.status(400).json({
         success: false,
-        message: 'Provide from and/or to date (YYYY-MM-DD)',
+        message: 'Provide from and/or to date (YYYY-MM-DD), or set all: true',
       });
     }
 
-    const dateFilter = buildImportDateFilter(from, to);
-    if (!dateFilter) {
-      return res.status(400).json({ success: false, message: 'Invalid date range' });
+    const filter = { importSource: 'rss' };
+    if (!deleteAll) {
+      const dateFilter = buildImportDateFilter(from, to);
+      if (!dateFilter) {
+        return res.status(400).json({ success: false, message: 'Invalid date range' });
+      }
+      Object.assign(filter, dateFilter);
     }
-
-    const filter = { importSource: 'rss', ...dateFilter };
     if (status && Object.values(ARTICLE_STATUS).includes(status)) {
       filter.status = status;
     }
@@ -311,7 +378,15 @@ export const deleteRssArticlesByDate = async (req, res, next) => {
     if (dryRun) {
       return res.json({
         success: true,
-        data: { count, filter: { from: from || null, to: to || null, status: status || null } },
+        data: {
+          count,
+          filter: {
+            from: deleteAll ? null : from || null,
+            to: deleteAll ? null : to || null,
+            status: status || null,
+            all: deleteAll,
+          },
+        },
         message: `${count} articles match`,
       });
     }
@@ -319,22 +394,28 @@ export const deleteRssArticlesByDate = async (req, res, next) => {
     if (!count) {
       return res.json({
         success: true,
-        message: 'No articles matched that date range',
+        message: 'No articles matched that filter',
         data: { deleted: 0 },
       });
     }
 
-    const hadPublished = await Article.exists({
-      ...filter,
-      status: ARTICLE_STATUS.PUBLISHED,
-    });
-    const result = await Article.deleteMany(filter);
+    const hadPublished =
+      filter.status === ARTICLE_STATUS.PUBLISHED ||
+      (!filter.status &&
+        Boolean(
+          await Article.exists({
+            ...filter,
+            status: ARTICLE_STATUS.PUBLISHED,
+          })
+        ));
+
+    const deletedCount = await deleteRssArticlesBatched(filter);
     if (hadPublished) invalidateRssCache();
 
     res.json({
       success: true,
-      message: `Deleted ${result.deletedCount} articles by date`,
-      data: { deleted: result.deletedCount },
+      message: `Deleted ${deletedCount} articles`,
+      data: { deleted: deletedCount },
     });
   } catch (error) {
     next(error);

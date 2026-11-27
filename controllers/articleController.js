@@ -1,9 +1,53 @@
 import mongoose from 'mongoose';
 import Article from '../models/Article.js';
+import Author from '../models/Author.js';
 import { sanitizeContent } from '../utils/sanitize.js';
 import { generateSlug, paginate } from '../utils/helpers.js';
-import { ARTICLE_STATUS } from '../config/constants.js';
+import { ARTICLE_STATUS, ROLES } from '../config/constants.js';
 import { invalidateRssCache } from '../services/rssFeedService.js';
+
+/** AUTHOR may set only these; publish/trash is admin-only after review */
+const AUTHOR_WRITABLE_STATUSES = [ARTICLE_STATUS.DRAFT, ARTICLE_STATUS.PENDING];
+/** AUTHOR may view these (own articles) including after admin publish/reject */
+const AUTHOR_VISIBLE_STATUSES = [
+  ARTICLE_STATUS.DRAFT,
+  ARTICLE_STATUS.PENDING,
+  ARTICLE_STATUS.PUBLISHED,
+  ARTICLE_STATUS.TRASH,
+];
+
+const isAuthorRole = (user) => user?.role === ROLES.AUTHOR;
+
+const getLinkedAuthorIds = async (userId) => {
+  if (!userId) return [];
+  const rows = await Author.find({ user: userId }).select('_id').lean();
+  return rows.map((r) => r._id);
+};
+
+/** AUTHOR may access if they created it or their linked Author byline is on the article. */
+const assertAuthorOwnsArticle = async (user, article) => {
+  if (!isAuthorRole(user)) return true;
+  if (article?.createdBy?.toString() === user._id.toString()) return true;
+  const authorId = article?.author?._id || article?.author;
+  if (!authorId) return false;
+  const linked = await Author.exists({ _id: authorId, user: user._id });
+  return Boolean(linked);
+};
+
+const clampAuthorStatus = (status) => {
+  if (AUTHOR_WRITABLE_STATUSES.includes(status)) return status;
+  return ARTICLE_STATUS.DRAFT;
+};
+
+const buildAuthorOwnFilter = async (userId) => {
+  const linkedAuthorIds = await getLinkedAuthorIds(userId);
+  return {
+    $or: [
+      { createdBy: userId },
+      ...(linkedAuthorIds.length ? [{ author: { $in: linkedAuthorIds } }] : []),
+    ],
+  };
+};
 
 const MUST_READ_POPULATE = {
   path: 'mustReadArticles',
@@ -78,6 +122,20 @@ export const getArticles = async (req, res, next) => {
 
     if (!req.user) {
       Object.assign(query, getPublishedQuery());
+    } else if (isAuthorRole(req.user)) {
+      // Authors only see their own articles (by createdBy or linked byline)
+      if (query.status && !AUTHOR_VISIBLE_STATUSES.includes(query.status)) {
+        return res.json({
+          success: true,
+          data: [],
+          pagination: { page, limit, total: 0, pages: 0 },
+        });
+      }
+      const own = await buildAuthorOwnFilter(req.user._id);
+      Object.assign(query, own);
+      if (!query.status) {
+        query.status = { $in: AUTHOR_VISIBLE_STATUSES };
+      }
     }
 
     const sort =
@@ -138,6 +196,9 @@ export const getArticleById = async (req, res, next) => {
     const article = await Article.findById(req.params.id).populate(populateFields);
     if (!article) {
       return res.status(404).json({ success: false, message: 'Article not found' });
+    }
+    if (!(await assertAuthorOwnsArticle(req.user, article))) {
+      return res.status(403).json({ success: false, message: 'Not authorized' });
     }
     res.json({ success: true, data: article });
   } catch (error) {
@@ -249,6 +310,22 @@ export const getMustWatch = async (req, res, next) => {
   try {
     const limit = Math.min(parseInt(req.query.limit) || 8, 20);
     const articles = await Article.find({ ...getPublishedQuery(), isMustWatch: true })
+      .populate(populateFields)
+      .sort({ publishedAt: -1 })
+      .limit(limit)
+      .lean();
+
+    res.json({ success: true, data: articles });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** Homepage “முக்கிய செய்திகள்” — articles with Breaking checkbox */
+export const getBreaking = async (req, res, next) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit, 10) || 10, 20);
+    const articles = await Article.find({ ...getPublishedQuery(), isBreaking: true })
       .populate(populateFields)
       .sort({ publishedAt: -1 })
       .limit(limit)
@@ -458,6 +535,10 @@ export const createArticle = async (req, res, next) => {
       data.mustReadArticles = sanitizeMustReadArticles(req.body.mustReadArticles);
     }
 
+    if (isAuthorRole(req.user)) {
+      data.status = clampAuthorStatus(data.status);
+    }
+
     if (data.status === ARTICLE_STATUS.PUBLISHED && !data.publishedAt) {
       data.publishedAt = new Date();
     }
@@ -478,8 +559,19 @@ export const updateArticle = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Article not found' });
     }
 
-    if (req.user.role === 'AUTHOR' && article.createdBy?.toString() !== req.user._id.toString()) {
+    if (!(await assertAuthorOwnsArticle(req.user, article))) {
       return res.status(403).json({ success: false, message: 'Not authorized' });
+    }
+
+    // Authors cannot change published or trashed articles — admin only
+    if (
+      isAuthorRole(req.user) &&
+      [ARTICLE_STATUS.PUBLISHED, ARTICLE_STATUS.TRASH].includes(article.status)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'Published and Trash articles can only be edited by admin',
+      });
     }
 
     const data = applyPublishTimestamp({ ...req.body }, article);
@@ -487,6 +579,10 @@ export const updateArticle = async (req, res, next) => {
     if (data.title && !data.slug) data.slug = await generateSlug(data.title, req.params.id);
     if (Object.prototype.hasOwnProperty.call(req.body, 'mustReadArticles')) {
       data.mustReadArticles = sanitizeMustReadArticles(req.body.mustReadArticles, req.params.id);
+    }
+
+    if (isAuthorRole(req.user) && Object.prototype.hasOwnProperty.call(data, 'status')) {
+      data.status = clampAuthorStatus(data.status);
     }
 
     if (data.status === ARTICLE_STATUS.PUBLISHED && !data.publishedAt && !article.publishedAt) {
@@ -510,6 +606,10 @@ export const deleteArticle = async (req, res, next) => {
     const article = await Article.findById(req.params.id);
     if (!article) {
       return res.status(404).json({ success: false, message: 'Article not found' });
+    }
+
+    if (!(await assertAuthorOwnsArticle(req.user, article))) {
+      return res.status(403).json({ success: false, message: 'Not authorized' });
     }
 
     const permanent =

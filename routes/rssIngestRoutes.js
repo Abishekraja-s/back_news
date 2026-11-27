@@ -10,6 +10,7 @@ import {
   bulkPublishRssArticles,
   bulkDeleteRssArticles,
   deleteRssArticlesByDate,
+  refreshRssArticleSlugs,
   deleteRssArticle,
 } from '../controllers/rssIngestController.js';
 import { protect, authorize } from '../middleware/auth.js';
@@ -31,6 +32,7 @@ router.get('/articles', listRssArticles);
 router.post('/articles/bulk-publish', bulkPublishRssArticles);
 router.post('/articles/bulk-delete', bulkDeleteRssArticles);
 router.post('/articles/delete-by-date', deleteRssArticlesByDate);
+router.post('/articles/refresh-slugs', refreshRssArticleSlugs);
 router.post('/articles/:id/publish', publishRssArticle);
 router.delete('/articles/:id', deleteRssArticle);
 

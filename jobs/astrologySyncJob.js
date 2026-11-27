@@ -4,6 +4,7 @@ import {
   syncAstrologyNow,
   getNextSyncDate,
   dateInTimezone,
+  countQualityHoroscopesToday,
 } from '../services/astrologyService.js';
 import { DEFAULT_TIMEZONE } from '../config/astrologyConstants.js';
 
@@ -53,10 +54,22 @@ const maybeCatchUpSync = async (label = 'cron') => {
 
     const tz = config.timezone || DEFAULT_TIMEZONE;
     const count = await todayRasiCount(tz);
-    if (count >= 12) return { skipped: true, reason: 'complete', count };
+    const quality = await countQualityHoroscopesToday(tz);
+    // 12 Western-only rows still need re-sync for proper Tamil + English
+    if (count >= 12 && quality >= 12) {
+      return { skipped: true, reason: 'complete', count, quality };
+    }
 
     running = true;
-    console.log(`[Astrology] Catch-up sync (${label}) — today has ${count}/12 rasis`);
+    console.log(
+      `[Astrology] Catch-up sync (${label}) — today has ${count}/12 rows, ${quality}/12 quality bilingual`
+    );
+    // Heal Western-only DB: prefer free Namma provider
+    if (quality < 12 && config.apiProvider !== 'astrologyapi') {
+      config.apiProvider = 'free';
+      config.autoSync = true;
+      await config.save();
+    }
     const result = await syncAstrologyNow(label);
     console.log(
       `[Astrology] ${label}: ${result.status || (result.success ? 'success' : 'failed')} date=${result.date} rasis=${result.rasiUpdated || 0}`
@@ -126,9 +139,9 @@ const scheduleNext = async () => {
 
 /**
  * Daily astrology sync + catch-up when today's data is missing.
- * - Nightly at configured syncTime (default 00:05 Asia/Kolkata)
+ * - Nightly at configured syncTime (default 00:05 Asia/Kolkata ≈ 12 AM)
  * - Startup catch-up if today incomplete
- * - Periodic catch-up every 30 min (covers offline-at-midnight)
+ * - Periodic catch-up every 20 min (covers offline-at-midnight + morning refresh)
  */
 export const startAstrologySyncJob = () => {
   setTimeout(async () => {
@@ -139,7 +152,7 @@ export const startAstrologySyncJob = () => {
   if (catchUpInterval) clearInterval(catchUpInterval);
   catchUpInterval = setInterval(() => {
     maybeCatchUpSync('cron');
-  }, 30 * 60 * 1000);
+  }, 20 * 60 * 1000);
 
   if (rescheduleInterval) clearInterval(rescheduleInterval);
   rescheduleInterval = setInterval(() => {

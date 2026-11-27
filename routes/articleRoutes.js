@@ -6,6 +6,7 @@ import {
   getLatest,
   getFeatured,
   getMustWatch,
+  getBreaking,
   getPopular,
   getByCategory,
   getByDistrict,
@@ -27,6 +28,7 @@ const writers = [ROLES.SUPER_ADMIN, ROLES.EDITOR, ROLES.REPORTER, ROLES.AUTHOR];
 router.get('/latest', getLatest);
 router.get('/featured', getFeatured);
 router.get('/must-watch', getMustWatch);
+router.get('/breaking', getBreaking);
 router.get('/popular', getPopular);
 router.get('/search', searchArticles);
 router.get('/category/:slug', getByCategory);

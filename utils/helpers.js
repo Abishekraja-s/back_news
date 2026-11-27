@@ -2,32 +2,71 @@ import slugify from 'slugify';
 import Article from '../models/Article.js';
 import GoogleNewsItem from '../models/GoogleNewsItem.js';
 
+const isGarbageSlug = (s = '') =>
+  !s ||
+  s.length < 2 ||
+  !/\p{L}/u.test(s) || // must contain at least one letter (Tamil or Latin)
+  /^[\s.\-_:!|0-9]+$/u.test(s) ||
+  /^(rss|article|news)-[a-z0-9]+$/i.test(s);
+
+/**
+ * Build a URL slug from title.
+ * slugify() often returns "" or ".." for Tamil — use unicode Tamil slug instead.
+ */
+export const titleToSlugBase = (title = '', fallbackPrefix = 'article') => {
+  const text = String(title || '').trim();
+
+  const fromSlugify = [
+    slugify(text, { lower: true, strict: true, locale: 'ta' }),
+    slugify(text, { lower: true, strict: false, locale: 'ta' }),
+    slugify(text, { lower: true, strict: true }),
+  ].find((s) => s && !isGarbageSlug(s));
+
+  let base = fromSlugify || '';
+
+  if (!base) {
+    // \p{M} keeps Tamil virama/combining marks so அனுமதி stays intact
+    base = text
+      .toLowerCase()
+      .replace(/[^\p{L}\p{M}\p{N}\s-]+/gu, '')
+      .replace(/\s+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 100);
+  }
+
+  if (isGarbageSlug(base)) {
+    const ascii = text
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]+/g, '')
+      .replace(/\s+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 80);
+    base = ascii && !isGarbageSlug(ascii) ? ascii : `${fallbackPrefix}-${Date.now().toString(36)}`;
+  }
+  return base;
+};
+
+const escapeRegex = (s = '') => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 export const generateSlug = async (title, excludeId = null) => {
-  let baseSlug = slugify(title, { lower: true, strict: true, locale: 'ta' });
-  if (!baseSlug) {
-    baseSlug = slugify(title, { lower: true, strict: false }) || `article-${Date.now()}`;
-  }
+  const baseSlug = titleToSlugBase(title, 'article');
+  const filter = {
+    slug: { $regex: `^${escapeRegex(baseSlug)}(-\\d+)?$` },
+  };
+  if (excludeId) filter._id = { $ne: excludeId };
+  const taken = await Article.find(filter).select('slug').lean();
+  const used = new Set(taken.map((r) => r.slug));
 
-  let slug = baseSlug;
+  if (!used.has(baseSlug)) return baseSlug;
   let counter = 1;
-
-  while (true) {
-    const query = { slug };
-    if (excludeId) query._id = { $ne: excludeId };
-    const existing = await Article.findOne(query);
-    if (!existing) break;
-    slug = `${baseSlug}-${counter}`;
-    counter++;
-  }
-
-  return slug;
+  while (used.has(`${baseSlug}-${counter}`)) counter += 1;
+  return `${baseSlug}-${counter}`;
 };
 
 export const generateGoogleNewsSlug = async (title, excludeId = null) => {
-  let baseSlug = slugify(title, { lower: true, strict: true, locale: 'ta' });
-  if (!baseSlug) {
-    baseSlug = slugify(title, { lower: true, strict: false }) || `news-${Date.now()}`;
-  }
+  const baseSlug = titleToSlugBase(title, 'news');
 
   let slug = baseSlug;
   let counter = 1;

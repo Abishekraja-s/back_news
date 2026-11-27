@@ -1,6 +1,8 @@
 import RolePermission from '../models/RolePermission.js';
 import {
   ADMIN_PAGES,
+  ADMIN_MODULES,
+  ACTION_LABELS,
   ADMIN_ROLES,
   ALL_ADMIN_PAGE_KEYS,
   DEFAULT_ROLE_PERMISSIONS,
@@ -23,8 +25,18 @@ const getOrCreateConfig = async () => {
       changed = true;
     }
   }
+  // Drop obsolete page keys when ADMIN_PAGES changes
+  for (const role of Object.keys(roles)) {
+    if (!Array.isArray(roles[role])) continue;
+    const cleaned = roles[role].filter((k) => ALL_ADMIN_PAGE_KEYS.includes(k));
+    if (cleaned.length !== roles[role].length) {
+      roles[role] = cleaned;
+      changed = true;
+    }
+  }
   if (changed) {
     config.roles = roles;
+    config.markModified('roles');
     await config.save();
   }
   return config;
@@ -50,6 +62,8 @@ export const getPermissionConfig = async (req, res, next) => {
       success: true,
       data: {
         pages: ADMIN_PAGES,
+        modules: ADMIN_MODULES,
+        actionLabels: ACTION_LABELS,
         roles,
         adminRoles: ADMIN_ROLES,
       },

@@ -1,28 +1,41 @@
-import dotenv from 'dotenv';
-dotenv.config();
+/**
+ * One-shot: force free Namma bilingual sync for today.
+ * Usage: node scripts/syncAstrologyBilingual.js
+ */
+import 'dotenv/config';
 import mongoose from 'mongoose';
-import { syncAstrologyNow, getOrCreateAstrologyConfig } from '../services/astrologyService.js';
+import {
+  getOrCreateAstrologyConfig,
+  syncAstrologyNow,
+  countQualityHoroscopesToday,
+} from '../services/astrologyService.js';
+import { DEFAULT_TIMEZONE } from '../config/astrologyConstants.js';
 
-await mongoose.connect(process.env.MONGODB_URI);
+const uri = process.env.MONGODB_URI || process.env.MONGO_URI;
+if (!uri) {
+  console.error('Missing MONGODB_URI');
+  process.exit(1);
+}
+
+await mongoose.connect(uri);
 const config = await getOrCreateAstrologyConfig();
-config.syncInProgress = false;
 config.apiProvider = 'free';
-config.apiBaseUrl = 'https://ohmanda.com/api/horoscope';
+config.autoSync = true;
+config.syncInProgress = false;
 await config.save();
 
-console.log('Starting bilingual sync...');
-const result = await syncAstrologyNow('manual');
-console.log(JSON.stringify(result, null, 2));
+const before = await countQualityHoroscopesToday(config.timezone || DEFAULT_TIMEZONE);
+console.log(`Quality before: ${before}/12`);
 
-const sample = await mongoose.connection.db.collection('dailyhoroscopes').findOne({
+const result = await syncAstrologyNow('manual');
+const after = await countQualityHoroscopesToday(config.timezone || DEFAULT_TIMEZONE);
+console.log(JSON.stringify({ result: {
+  success: result.success,
+  status: result.status,
   date: result.date,
-  rasi: 'mesham',
-});
-console.log('SAMPLE mesham TA:', (sample?.predictionTamil || '').slice(0, 160));
-console.log('SAMPLE mesham EN:', (sample?.prediction || '').slice(0, 160));
-const withTa = await mongoose.connection.db.collection('dailyhoroscopes').countDocuments({
-  date: result.date,
-  predictionTamil: { $nin: [null, ''] },
-});
-console.log('With Tamil prediction:', withTa);
+  rasiUpdated: result.rasiUpdated,
+  message: result.message,
+}, qualityAfter: after }, null, 2));
+
 await mongoose.disconnect();
+process.exit(result.success ? 0 : 1);

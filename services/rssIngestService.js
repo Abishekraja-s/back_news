@@ -3,7 +3,6 @@
  * Full article enrich from publisher page + Tamil translation (Gemini).
  */
 
-import slugify from 'slugify';
 import Article from '../models/Article.js';
 import RssFeedSource from '../models/RssFeedSource.js';
 import { ARTICLE_STATUS } from '../config/constants.js';
@@ -386,9 +385,8 @@ const buildArticlePayload = async (prepared, source) => {
     .filter(Boolean)
     .slice(0, 12);
 
-  const slugBase =
-    slugify(title, { lower: true, strict: true }) || `rss-${Date.now().toString(36)}`;
-  const slug = await generateSlug(slugBase);
+  // Auto slug from title (Tamil-aware, unique) — same as article form behavior
+  const slug = await generateSlug(title);
 
   const status = source.createAsStatus || ARTICLE_STATUS.DRAFT;
   const payload = {

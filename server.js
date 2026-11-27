@@ -129,9 +129,24 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads'), {
   setHeaders(res, filePath) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Accept-Ranges', 'bytes');
     if (filePath.endsWith('.mp4')) {
       res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+    } else if (/\.mp3$/i.test(filePath)) {
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+    } else if (/\.wav$/i.test(filePath)) {
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+    } else if (/\.ogg$/i.test(filePath)) {
+      res.setHeader('Content-Type', 'audio/ogg');
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+    } else if (/\.m4a$/i.test(filePath)) {
+      res.setHeader('Content-Type', 'audio/mp4');
+      res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+    } else if (/\.aac$/i.test(filePath)) {
+      res.setHeader('Content-Type', 'audio/aac');
       res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
     } else if (/\.(png|jpe?g|gif|webp)$/i.test(filePath)) {
       res.setHeader('Cache-Control', 'public, max-age=604800, immutable');

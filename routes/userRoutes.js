@@ -1,5 +1,12 @@
 import express from 'express';
-import { getUsers, createUser, updateUser, deleteUser, getRoles } from '../controllers/userController.js';
+import {
+  getUsers,
+  createUser,
+  updateUser,
+  setUserPassword,
+  deleteUser,
+  getRoles,
+} from '../controllers/userController.js';
 import {
   getPermissionConfig,
   getMyPermissions,
@@ -20,6 +27,7 @@ router.get('/', protect, authorize(ROLES.SUPER_ADMIN), getUsers);
 router.get('/roles', protect, authorize(ROLES.SUPER_ADMIN), getRoles);
 router.post('/', protect, authorize(ROLES.SUPER_ADMIN), createUser);
 router.put('/:id', protect, authorize(ROLES.SUPER_ADMIN), updateUser);
+router.put('/:id/password', protect, authorize(ROLES.SUPER_ADMIN), setUserPassword);
 router.delete('/:id', protect, authorize(ROLES.SUPER_ADMIN), deleteUser);
 
 export default router;

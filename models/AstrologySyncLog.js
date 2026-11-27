@@ -13,7 +13,7 @@ const astrologySyncLogSchema = new mongoose.Schema(
     },
     trigger: {
       type: String,
-      enum: ['manual', 'cron', 'startup'],
+      enum: ['manual', 'cron', 'startup', 'public'],
       default: 'manual',
       index: true,
     },

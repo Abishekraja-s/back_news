@@ -110,6 +110,11 @@ const limiter = rateLimit({
   message: { success: false, message: 'Too many requests' },
   standardHeaders: true,
   legacyHeaders: false,
+  // Logos/videos must not count toward API rate limits (Netlify → Render)
+  skip: (req) => {
+    const url = `${req.originalUrl || ''}${req.url || ''}${req.path || ''}`;
+    return url.includes('/brand-assets/');
+  },
 });
 
 const authLimiter = rateLimit({

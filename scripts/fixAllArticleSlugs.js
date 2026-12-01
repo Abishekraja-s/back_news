@@ -1,5 +1,5 @@
 /**
- * Rebuild RSS / weak / garbage slugs from titles (Tamil-safe).
+ * Rebuild all non-English / weak slugs to English-only transliterated slugs.
  * Usage: node scripts/fixAllArticleSlugs.js
  */
 import 'dotenv/config';
@@ -9,20 +9,18 @@ import { titleToSlugBase } from '../utils/helpers.js';
 
 const needsRebuild = (slug = '') =>
   !slug ||
-  slug.length < 3 ||
+  slug.length < 2 ||
+  /[^\x00-\x7f]/.test(slug) || // Tamil / any non-ASCII
+  !/[a-z]/i.test(slug) ||
   /^rss-[a-z0-9]+$/i.test(slug) ||
   /^article-[a-z0-9]+$/i.test(slug) ||
-  /^news-[a-z0-9]+$/i.test(slug) ||
-  /^[\s.\-_:!|]+$/u.test(slug);
+  /^news-[a-z0-9]+$/i.test(slug);
 
 await mongoose.connect(process.env.MONGODB_URI || process.env.MONGO_URI);
 
-const all = await Article.find({}).select('_id title slug importSource').lean();
+const all = await Article.find({}).select('_id title slug').lean();
 const used = new Set(all.map((a) => a.slug).filter(Boolean));
-
-const targets = all.filter(
-  (a) => a.importSource === 'rss' || needsRebuild(a.slug)
-);
+const targets = all.filter((a) => needsRebuild(a.slug));
 
 console.log(`Total=${all.length} · rebuild targets=${targets.length}`);
 
@@ -39,10 +37,8 @@ const allocate = (title, currentSlug) => {
   return slug;
 };
 
-let updated = 0;
-const samples = [];
 const ops = [];
-
+const samples = [];
 for (const row of targets) {
   const next = allocate(row.title, row.slug);
   if (next === row.slug) continue;
@@ -52,12 +48,11 @@ for (const row of targets) {
       update: { $set: { slug: next } },
     },
   });
-  updated += 1;
   if (samples.length < 12) {
     samples.push({
-      old: row.slug,
+      old: String(row.slug || '').slice(0, 60),
       new: next,
-      title: String(row.title || '').slice(0, 70),
+      title: String(row.title || '').slice(0, 60),
     });
   }
 }
@@ -68,5 +63,5 @@ for (let i = 0; i < ops.length; i += BATCH) {
   console.log(`… wrote ${Math.min(i + BATCH, ops.length)} / ${ops.length}`);
 }
 
-console.log(JSON.stringify({ targets: targets.length, updated, samples }, null, 2));
+console.log(JSON.stringify({ targets: targets.length, updated: ops.length, samples }, null, 2));
 await mongoose.disconnect();

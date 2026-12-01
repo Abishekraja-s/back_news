@@ -7,6 +7,7 @@ import {
   getFeatured,
   getMustWatch,
   getBreaking,
+  getImportant,
   getPopular,
   getByCategory,
   getByDistrict,
@@ -29,6 +30,7 @@ router.get('/latest', getLatest);
 router.get('/featured', getFeatured);
 router.get('/must-watch', getMustWatch);
 router.get('/breaking', getBreaking);
+router.get('/important', getImportant);
 router.get('/popular', getPopular);
 router.get('/search', searchArticles);
 router.get('/category/:slug', getByCategory);

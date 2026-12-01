@@ -19,6 +19,7 @@ import advertisementRoutes from './routes/advertisementRoutes.js';
 import mediaRoutes from './routes/mediaRoutes.js';
 import userRoutes from './routes/userRoutes.js';
 import settingRoutes from './routes/settingRoutes.js';
+import { streamBrandAsset } from './controllers/settingController.js';
 import commentRoutes from './routes/commentRoutes.js';
 import newsletterRoutes from './routes/newsletterRoutes.js';
 import featureRoutes from './routes/featureRoutes.js';
@@ -163,6 +164,8 @@ app.use('/api/advertisements', advertisementRoutes);
 app.use('/api/media', mediaRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/settings', settingRoutes);
+/** Durable brand logos/videos stored in MongoDB GridFS (survives Render disk wipes) */
+app.get('/api/brand-assets/:id', streamBrandAsset);
 app.use('/api/comments', commentRoutes);
 app.use('/api/newsletter', newsletterRoutes);
 app.use('/api/features', featureRoutes);

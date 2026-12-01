@@ -57,6 +57,8 @@ const articleSchema = new mongoose.Schema(
     isBreaking: { type: Boolean, default: false },
     isLive: { type: Boolean, default: false },
     isMustWatch: { type: Boolean, default: false },
+    isPopular: { type: Boolean, default: false },
+    isImportant: { type: Boolean, default: false },
     /** Manually linked “Must Read” articles (editor picks from recent list) */
     mustReadArticles: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Article' }],
     audioReader: { type: String, default: '' },
@@ -85,7 +87,8 @@ articleSchema.index({ tags: 1 });
 articleSchema.index({ views: -1 });
 articleSchema.index({ isFeatured: 1, status: 1 });
 articleSchema.index({ isMustWatch: 1, status: 1, publishedAt: -1 });
-articleSchema.index({ isBreaking: 1, status: 1, publishedAt: -1 });
+articleSchema.index({ isPopular: 1, status: 1, publishedAt: -1 });
+articleSchema.index({ isImportant: 1, status: 1, publishedAt: -1 });
 articleSchema.index(
   { title: 'text', excerpt: 'text', content: 'text', tags: 'text' },
   { weights: { title: 10, excerpt: 5, tags: 3, content: 1 } }

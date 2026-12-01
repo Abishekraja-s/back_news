@@ -1,49 +1,53 @@
 import slugify from 'slugify';
+import { slugify as translitSlugify } from 'transliteration';
 import Article from '../models/Article.js';
 import GoogleNewsItem from '../models/GoogleNewsItem.js';
 
 const isGarbageSlug = (s = '') =>
   !s ||
   s.length < 2 ||
-  !/\p{L}/u.test(s) || // must contain at least one letter (Tamil or Latin)
+  /[^\x00-\x7f]/.test(s) || // non-ASCII (e.g. Tamil) not allowed
+  !/[a-z]/i.test(s) || // must have at least one English letter
   /^[\s.\-_:!|0-9]+$/u.test(s) ||
   /^(rss|article|news)-[a-z0-9]+$/i.test(s);
 
 /**
- * Build a URL slug from title.
- * slugify() often returns "" or ".." for Tamil — use unicode Tamil slug instead.
+ * English-only URL slug from title (Tamil/other scripts → Latin via transliteration).
  */
 export const titleToSlugBase = (title = '', fallbackPrefix = 'article') => {
   const text = String(title || '').trim();
 
-  const fromSlugify = [
-    slugify(text, { lower: true, strict: true, locale: 'ta' }),
-    slugify(text, { lower: true, strict: false, locale: 'ta' }),
-    slugify(text, { lower: true, strict: true }),
-  ].find((s) => s && !isGarbageSlug(s));
+  // 1) Transliterate any script to Latin, then strict ASCII slug
+  let base = '';
+  try {
+    base = translitSlugify(text, { lowercase: true, separator: '-', allowedChars: 'a-zA-Z0-9-' }) || '';
+  } catch {
+    base = '';
+  }
 
-  let base = fromSlugify || '';
+  base = String(base)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 100);
 
-  if (!base) {
-    // \p{M} keeps Tamil virama/combining marks so அனுமதி stays intact
-    base = text
+  // 2) Fallback: plain slugify / ASCII strip
+  if (isGarbageSlug(base)) {
+    base =
+      slugify(text, { lower: true, strict: true, locale: 'en' }) ||
+      slugify(text, { lower: true, strict: true }) ||
+      '';
+    base = String(base)
       .toLowerCase()
-      .replace(/[^\p{L}\p{M}\p{N}\s-]+/gu, '')
-      .replace(/\s+/g, '-')
+      .replace(/[^a-z0-9-]+/g, '-')
       .replace(/-+/g, '-')
       .replace(/^-|-$/g, '')
       .slice(0, 100);
   }
 
   if (isGarbageSlug(base)) {
-    const ascii = text
-      .toLowerCase()
-      .replace(/[^a-z0-9\s-]+/g, '')
-      .replace(/\s+/g, '-')
-      .replace(/-+/g, '-')
-      .replace(/^-|-$/g, '')
-      .slice(0, 80);
-    base = ascii && !isGarbageSlug(ascii) ? ascii : `${fallbackPrefix}-${Date.now().toString(36)}`;
+    base = `${fallbackPrefix}-${Date.now().toString(36)}`;
   }
   return base;
 };

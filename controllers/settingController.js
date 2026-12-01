@@ -4,6 +4,12 @@ import { fileURLToPath } from 'url';
 import Setting from '../models/Setting.js';
 import { optimizeBrandMp4 } from '../utils/brandVideoOptimizer.js';
 import { formatSmtpError, getMailStatus, sendMail } from '../utils/mail.js';
+import {
+  storeBrandFileInGridFs,
+  deleteBrandGridFsId,
+  openBrandDownloadStream,
+  findBrandGridFsFile,
+} from '../utils/brandAssetStorage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -83,7 +89,7 @@ export const normalizeBrandAsset = (value) => {
   if (!value) return null;
   if (typeof value === 'string') {
     const url = value.trim();
-    return url ? { url, version: null, mimeType: null } : null;
+    return url ? { url, version: null, mimeType: null, gridFsId: null } : null;
   }
   if (typeof value === 'object' && value.url) {
     return {
@@ -92,6 +98,8 @@ export const normalizeBrandAsset = (value) => {
       version: value.version || null,
       mimeType: value.mimeType || null,
       optimized: Boolean(value.optimized),
+      gridFsId: value.gridFsId || null,
+      posterGridFsId: value.posterGridFsId || null,
     };
   }
   return null;
@@ -142,12 +150,18 @@ const buildSettingsResult = (stored = []) => {
   return result;
 };
 
-const deleteBrandFile = (asset) => {
+const deleteBrandFile = async (asset) => {
   const parsed = normalizeBrandAsset(asset);
-  if (!parsed?.url?.startsWith('/uploads/')) return;
-  const filePath = path.join(uploadDir, path.basename(parsed.url));
-  if (fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
+  if (!parsed) return;
+
+  // Durable GridFS copies (preferred)
+  if (parsed.gridFsId) await deleteBrandGridFsId(parsed.gridFsId);
+  if (parsed.posterGridFsId) await deleteBrandGridFsId(parsed.posterGridFsId);
+
+  // Legacy disk copies (Render disk is ephemeral — best-effort cleanup)
+  if (parsed?.url?.startsWith('/uploads/')) {
+    const filePath = path.join(uploadDir, path.basename(parsed.url));
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
   }
   if (parsed.posterUrl?.startsWith('/uploads/')) {
     const posterPath = path.join(uploadDir, path.basename(parsed.posterUrl));
@@ -320,7 +334,6 @@ export const uploadBrandSetting = async (req, res, next) => {
     }
 
     const existing = await Setting.findOne({ key: type });
-    deleteBrandFile(existing?.value);
 
     let finalPath = req.file.path;
     let posterPath = null;
@@ -333,15 +346,34 @@ export const uploadBrandSetting = async (req, res, next) => {
       optimized = result.optimized;
     }
 
+    // Persist in MongoDB GridFS so logos survive Render redeploys / disk wipes
+    const gridFsId = await storeBrandFileInGridFs(finalPath, {
+      filename: path.basename(finalPath),
+      contentType: req.file.mimetype,
+      metadata: { brandKey: type },
+    });
+
+    let posterGridFsId = null;
+    if (posterPath && fs.existsSync(posterPath)) {
+      posterGridFsId = await storeBrandFileInGridFs(posterPath, {
+        filename: path.basename(posterPath),
+        contentType: 'image/jpeg',
+        metadata: { brandKey: type, kind: 'poster' },
+      });
+    }
+
     const asset = {
-      url: `/uploads/${path.basename(finalPath)}`,
+      // Stable API URL (not ephemeral /uploads on Render)
+      url: `/api/brand-assets/${gridFsId}`,
       version: Date.now(),
       mimeType: req.file.mimetype,
       optimized,
+      gridFsId,
     };
 
-    if (posterPath) {
-      asset.posterUrl = `/uploads/${path.basename(posterPath)}`;
+    if (posterGridFsId) {
+      asset.posterUrl = `/api/brand-assets/${posterGridFsId}`;
+      asset.posterGridFsId = posterGridFsId;
     }
 
     const setting = await Setting.findOneAndUpdate(
@@ -349,6 +381,20 @@ export const uploadBrandSetting = async (req, res, next) => {
       { key: type, value: asset, group: 'branding' },
       { upsert: true, new: true }
     );
+
+    // Only remove previous asset after the new one is safely stored
+    await deleteBrandFile(existing?.value);
+
+    // Disk copy is optional local cache — safe to remove after GridFS persist
+    try {
+      if (finalPath && fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
+      if (posterPath && fs.existsSync(posterPath)) fs.unlinkSync(posterPath);
+      if (req.file?.path && req.file.path !== finalPath && fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
+    } catch {
+      /* ignore */
+    }
 
     res.json({
       success: true,
@@ -362,6 +408,30 @@ export const uploadBrandSetting = async (req, res, next) => {
     if (req.file?.path && fs.existsSync(req.file.path)) {
       fs.unlinkSync(req.file.path);
     }
+    next(error);
+  }
+};
+
+/** Stream brand logo/video from MongoDB GridFS (public, cacheable). */
+export const streamBrandAsset = async (req, res, next) => {
+  try {
+    const id = req.params.id;
+    const file = await findBrandGridFsFile(id);
+    if (!file) {
+      return res.status(404).json({ success: false, message: 'Brand asset not found' });
+    }
+
+    const contentType = file.contentType || 'application/octet-stream';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (file.length != null) res.setHeader('Content-Length', String(file.length));
+
+    const download = openBrandDownloadStream(id);
+    download.on('error', (err) => next(err));
+    download.pipe(res);
+  } catch (error) {
     next(error);
   }
 };

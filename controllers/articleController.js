@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import Article from '../models/Article.js';
 import Author from '../models/Author.js';
+import '../models/Category.js';
 import { sanitizeContent } from '../utils/sanitize.js';
 import { generateSlug, paginate } from '../utils/helpers.js';
 import { ARTICLE_STATUS, ROLES } from '../config/constants.js';
@@ -94,6 +95,25 @@ const getPublishedQuery = () => ({
   ],
 });
 
+const ARTICLE_FLAG_KEYS = [
+  'isFeatured',
+  'isBreaking',
+  'isLive',
+  'isMustWatch',
+  'isPopular',
+  'isImportant',
+];
+
+/** Force checkbox flags to real booleans so homepage feeds can query them. */
+const applyArticleFlags = (data = {}, body = {}) => {
+  for (const key of ARTICLE_FLAG_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(body, key)) {
+      data[key] = body[key] === true || body[key] === 'true' || body[key] === 1 || body[key] === '1';
+    }
+  }
+  return data;
+};
+
 /** Ensure PUBLISHED articles always have a usable publishedAt */
 const applyPublishTimestamp = (data = {}, existing = null) => {
   if (data.publishedAt === '' || data.publishedAt === undefined) {
@@ -110,6 +130,15 @@ const applyPublishTimestamp = (data = {}, existing = null) => {
   return data;
 };
 
+/** Admin table needs category/author only — never full content / must-read trees */
+const listPopulateFields = [
+  { path: 'category', select: 'name nameTamil slug' },
+  { path: 'author', select: 'name slug' },
+];
+
+const ARTICLE_LIST_SELECT =
+  'title slug status category author publishedAt views createdAt updatedAt featuredImage isBreaking isImportant isPopular isFeatured isLive isMustWatch';
+
 export const getArticles = async (req, res, next) => {
   try {
     const { page, limit, skip } = paginate(req.query.page, req.query.limit);
@@ -119,6 +148,11 @@ export const getArticles = async (req, res, next) => {
     if (req.query.category) query.category = req.query.category;
     if (req.query.author) query.author = req.query.author;
     if (req.query.district) query.district = req.query.district;
+
+    const search = String(req.query.search || req.query.q || '').trim();
+    if (search) {
+      query.title = { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
+    }
 
     if (!req.user) {
       Object.assign(query, getPublishedQuery());
@@ -145,7 +179,8 @@ export const getArticles = async (req, res, next) => {
 
     const [articles, total] = await Promise.all([
       Article.find(query)
-        .populate(populateFields)
+        .select(ARTICLE_LIST_SELECT)
+        .populate(listPopulateFields)
         .sort(sort)
         .skip(skip)
         .limit(limit)
@@ -321,11 +356,18 @@ export const getMustWatch = async (req, res, next) => {
   }
 };
 
-/** Homepage “முக்கிய செய்திகள்” — articles with Breaking checkbox */
+/** Homepage Top Featured scroll — Breaking checkbox only (published; default all up to 50) */
 export const getBreaking = async (req, res, next) => {
   try {
-    const limit = Math.min(parseInt(req.query.limit, 10) || 10, 20);
-    const articles = await Article.find({ ...getPublishedQuery(), isBreaking: true })
+    const limit = Math.min(parseInt(req.query.limit, 10) || 50, 50);
+    const published = getPublishedQuery();
+    const articles = await Article.find({
+      $and: [
+        { status: published.status },
+        { $or: published.$or },
+        { isBreaking: true },
+      ],
+    })
       .populate(populateFields)
       .sort({ publishedAt: -1 })
       .limit(limit)
@@ -337,40 +379,55 @@ export const getBreaking = async (req, res, next) => {
   }
 };
 
-export const getPopular = async (req, res, next) => {
+/** Homepage “முக்கிய செய்திகள்” — Important checkbox (published, limit 10) */
+export const getImportant = async (req, res, next) => {
   try {
-    const limit = Math.min(parseInt(req.query.limit, 10) || 10, 30);
-    /** Default: last 7 days only (ignore older high-view articles) */
-    const days = Math.min(Math.max(parseInt(req.query.days, 10) || 7, 1), 30);
-    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-    const now = new Date();
-
+    const limit = Math.min(parseInt(req.query.limit, 10) || 10, 20);
+    const published = getPublishedQuery();
     const articles = await Article.find({
-      status: ARTICLE_STATUS.PUBLISHED,
       $and: [
-        {
-          $or: [
-            { publishedAt: { $gte: since, $lte: now } },
-            // Fallback when publishedAt missing — still must be recent
-            {
-              $and: [
-                {
-                  $or: [{ publishedAt: null }, { publishedAt: { $exists: false } }],
-                },
-                { createdAt: { $gte: since, $lte: now } },
-              ],
-            },
-          ],
-        },
+        { status: published.status },
+        { $or: published.$or },
+        { isImportant: true },
       ],
     })
       .populate(populateFields)
-      .sort({ views: -1, publishedAt: -1 })
+      .sort({ publishedAt: -1 })
       .limit(limit)
-      .select('title slug excerpt featuredImage category author publishedAt views createdAt')
       .lean();
 
-    res.json({ success: true, data: articles, meta: { days, since } });
+    res.json({ success: true, data: articles });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** Homepage “பிரபலமான செய்திகள்” — Popular checkbox only (published, limit 5) */
+export const getPopular = async (req, res, next) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit, 10) || 5, 30);
+    const published = getPublishedQuery();
+    const select =
+      'title slug excerpt featuredImage category author publishedAt views createdAt isPopular';
+
+    const articles = await Article.find({
+      $and: [
+        { status: published.status },
+        { $or: published.$or },
+        { isPopular: true },
+      ],
+    })
+      .select(select)
+      .populate(populateFields)
+      .sort({ publishedAt: -1 })
+      .limit(limit)
+      .lean();
+
+    res.json({
+      success: true,
+      data: articles,
+      meta: { source: 'popular' },
+    });
   } catch (error) {
     next(error);
   }
@@ -528,7 +585,10 @@ export const getRelated = async (req, res, next) => {
 
 export const createArticle = async (req, res, next) => {
   try {
-    const data = applyPublishTimestamp({ ...req.body, createdBy: req.user._id });
+    const data = applyArticleFlags(
+      applyPublishTimestamp({ ...req.body, createdBy: req.user._id }),
+      req.body
+    );
     data.content = sanitizeContent(data.content);
     data.slug = data.slug || (await generateSlug(data.title));
     if (Object.prototype.hasOwnProperty.call(req.body, 'mustReadArticles')) {
@@ -574,7 +634,7 @@ export const updateArticle = async (req, res, next) => {
       });
     }
 
-    const data = applyPublishTimestamp({ ...req.body }, article);
+    const data = applyArticleFlags(applyPublishTimestamp({ ...req.body }, article), req.body);
     if (data.content) data.content = sanitizeContent(data.content);
     if (data.title && !data.slug) data.slug = await generateSlug(data.title, req.params.id);
     if (Object.prototype.hasOwnProperty.call(req.body, 'mustReadArticles')) {
@@ -589,10 +649,23 @@ export const updateArticle = async (req, res, next) => {
       data.publishedAt = new Date();
     }
 
-    article = await Article.findByIdAndUpdate(req.params.id, data, {
-      new: true,
-      runValidators: true,
-    }).populate(populateFields);
+    // Strip keys that break findByIdAndUpdate / are server-owned
+    delete data._id;
+    delete data.id;
+    delete data.__v;
+    delete data.createdAt;
+    delete data.updatedAt;
+    delete data.createdBy;
+    delete data.views;
+
+    article = await Article.findByIdAndUpdate(
+      req.params.id,
+      { $set: data },
+      {
+        new: true,
+        runValidators: true,
+      }
+    ).populate(populateFields);
 
     invalidateRssCache();
     res.json({ success: true, data: article });

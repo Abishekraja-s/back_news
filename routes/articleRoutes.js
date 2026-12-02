@@ -17,6 +17,7 @@ import {
   updateArticle,
   deleteArticle,
   addLiveUpdate,
+  translateArticleToTamil,
   getDashboardStats,
 } from '../controllers/articleController.js';
 import { protect, authorize } from '../middleware/auth.js';
@@ -45,5 +46,12 @@ router.post('/', protect, authorize(...writers), createArticle);
 router.put('/:id', protect, authorize(...writers), updateArticle);
 router.delete('/:id', protect, authorize(...writers), deleteArticle);
 router.post('/:id/live-updates', protect, authorize(...editors), addLiveUpdate);
+// Admin/staff only — authors cannot convert English → Tamil
+router.post(
+  '/:id/translate-tamil',
+  protect,
+  authorize(ROLES.SUPER_ADMIN, ROLES.EDITOR, ROLES.REPORTER),
+  translateArticleToTamil
+);
 
 export default router;

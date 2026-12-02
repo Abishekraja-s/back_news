@@ -10,6 +10,35 @@ const populateSource = [
   { path: 'author', select: 'name slug' },
 ];
 
+/** Parse YYYY-MM-DD as local calendar day (avoids UTC offset misses). */
+const parseLocalDay = (ymd, endOfDay = false) => {
+  const m = String(ymd || '')
+    .trim()
+    .match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]) - 1;
+  const d = Number(m[3]);
+  if ([y, mo, d].some((n) => Number.isNaN(n))) return null;
+  const dt = endOfDay
+    ? new Date(y, mo, d, 23, 59, 59, 999)
+    : new Date(y, mo, d, 0, 0, 0, 0);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+};
+
+const buildImportDateFilter = (from, to) => {
+  const createdAt = {};
+  if (from) {
+    const start = parseLocalDay(from, false);
+    if (start) createdAt.$gte = start;
+  }
+  if (to) {
+    const end = parseLocalDay(to, true);
+    if (end) createdAt.$lte = end;
+  }
+  return Object.keys(createdAt).length ? { createdAt } : null;
+};
+
 export const listSources = async (req, res, next) => {
   try {
     const sources = await RssFeedSource.find()
@@ -62,7 +91,7 @@ export const createSource = async (req, res, next) => {
       createAsStatus: createAsStatus || ARTICLE_STATUS.DRAFT,
       maxItemsPerFetch: Number(maxItemsPerFetch) || 20,
       fetchFullContent: fetchFullContent !== false,
-      translateToTamil: translateToTamil !== false,
+      translateToTamil: false,
       createdBy: req.user._id,
     });
 
@@ -99,6 +128,8 @@ export const updateSource = async (req, res, next) => {
     fields.forEach((key) => {
       if (req.body[key] !== undefined) source[key] = req.body[key];
     });
+    // Auto English→Tamil on fetch disabled — use Edit Article → Convert to Tamil
+    source.translateToTamil = false;
     if (req.body.tags !== undefined) {
       source.tags = Array.isArray(req.body.tags)
         ? req.body.tags
@@ -163,7 +194,7 @@ export const fetchNow = async (req, res, next) => {
 
 export const listRssArticles = async (req, res, next) => {
   try {
-    const { page = 1, limit = 20, status, q, feedId } = req.query;
+    const { page = 1, limit = 20, status, q, feedId, from, to } = req.query;
     const filter = { importSource: 'rss' };
     if (status) filter.status = status;
     if (feedId) filter.rssFeed = feedId;
@@ -173,9 +204,11 @@ export const listRssArticles = async (req, res, next) => {
         { excerpt: new RegExp(q.trim(), 'i') },
       ];
     }
+    const dateFilter = buildImportDateFilter(from, to);
+    if (dateFilter) Object.assign(filter, dateFilter);
 
     const { page: pageNum, limit: limitNum, skip } = paginate(page, limit);
-    const [items, total] = await Promise.all([
+    const [items, total, newest] = await Promise.all([
       Article.find(filter)
         .populate('category', 'name nameTamil slug')
         .populate('author', 'name slug')
@@ -184,6 +217,10 @@ export const listRssArticles = async (req, res, next) => {
         .skip(skip)
         .limit(limitNum),
       Article.countDocuments(filter),
+      Article.findOne({ importSource: 'rss' })
+        .sort({ createdAt: -1 })
+        .select('createdAt')
+        .lean(),
     ]);
 
     res.json({
@@ -194,6 +231,9 @@ export const listRssArticles = async (req, res, next) => {
         limit: limitNum,
         total,
         pages: Math.max(Math.ceil(total / limitNum), 1),
+      },
+      meta: {
+        newestImportedAt: newest?.createdAt || null,
       },
     });
   } catch (error) {
@@ -304,38 +344,9 @@ export const bulkDeleteRssArticles = async (req, res, next) => {
   }
 };
 
-/** Parse YYYY-MM-DD as local calendar day (avoids UTC offset misses). */
-const parseLocalDay = (ymd, endOfDay = false) => {
-  const m = String(ymd || '')
-    .trim()
-    .match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!m) return null;
-  const y = Number(m[1]);
-  const mo = Number(m[2]) - 1;
-  const d = Number(m[3]);
-  if ([y, mo, d].some((n) => Number.isNaN(n))) return null;
-  const dt = endOfDay
-    ? new Date(y, mo, d, 23, 59, 59, 999)
-    : new Date(y, mo, d, 0, 0, 0, 0);
-  return Number.isNaN(dt.getTime()) ? null : dt;
-};
-
-const buildImportDateFilter = (from, to) => {
-  const createdAt = {};
-  if (from) {
-    const start = parseLocalDay(from, false);
-    if (start) createdAt.$gte = start;
-  }
-  if (to) {
-    const end = parseLocalDay(to, true);
-    if (end) createdAt.$lte = end;
-  }
-  return Object.keys(createdAt).length ? { createdAt } : null;
-};
-
-/** Large RSS imports (thousands) — delete in batches so proxies don't time out. */
+/** Large RSS imports (thousands) — delete in id batches so proxies don't time out. */
 const deleteRssArticlesBatched = async (filter) => {
-  const BATCH = 500;
+  const BATCH = 800;
   let deleted = 0;
   for (;;) {
     const batch = await Article.find(filter).select('_id').limit(BATCH).lean();
@@ -370,20 +381,28 @@ export const deleteRssArticlesByDate = async (req, res, next) => {
       }
       Object.assign(filter, dateFilter);
     }
-    if (status && Object.values(ARTICLE_STATUS).includes(status)) {
-      filter.status = status;
+    if (status && Object.values(ARTICLE_STATUS).includes(String(status).toUpperCase())) {
+      filter.status = String(status).toUpperCase();
     }
 
-    const count = await Article.countDocuments(filter);
+    const [count, newest] = await Promise.all([
+      Article.countDocuments(filter),
+      Article.findOne({ importSource: 'rss' })
+        .sort({ createdAt: -1 })
+        .select('createdAt')
+        .lean(),
+    ]);
+
     if (dryRun) {
       return res.json({
         success: true,
         data: {
           count,
+          newestImportedAt: newest?.createdAt || null,
           filter: {
             from: deleteAll ? null : from || null,
             to: deleteAll ? null : to || null,
-            status: status || null,
+            status: filter.status || null,
             all: deleteAll,
           },
         },
@@ -392,10 +411,15 @@ export const deleteRssArticlesByDate = async (req, res, next) => {
     }
 
     if (!count) {
+      const newestDay = newest?.createdAt
+        ? new Date(newest.createdAt).toISOString().slice(0, 10)
+        : null;
       return res.json({
         success: true,
-        message: 'No articles matched that filter',
-        data: { deleted: 0 },
+        message: newestDay
+          ? `No articles matched that filter. Newest import is ${newestDay} — widen “to” through today.`
+          : 'No articles matched that filter',
+        data: { deleted: 0, newestImportedAt: newest?.createdAt || null },
       });
     }
 

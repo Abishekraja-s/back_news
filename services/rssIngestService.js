@@ -8,9 +8,9 @@ import RssFeedSource from '../models/RssFeedSource.js';
 import { ARTICLE_STATUS } from '../config/constants.js';
 import { sanitizeContent } from '../utils/sanitize.js';
 import { generateSlug } from '../utils/helpers.js';
+import { buildRssAeoFields } from '../utils/rssAeoFields.js';
 import { invalidateRssCache } from './rssFeedService.js';
 import { enrichRssItem } from './articleEnrichmentService.js';
-import { translateNewsToTamil, hasTamil } from './rssTranslateService.js';
 
 const decodeXml = (s = '') =>
   String(s)
@@ -323,37 +323,9 @@ const prepareItemForArticle = async (item, source) => {
   );
   let contentHtml = plainToHtml(fullPlain || title);
 
-  let translated = false;
-  if (source.translateToTamil !== false) {
-    const runTranslate = async () => {
-      const ta = await translateNewsToTamil({
-        title,
-        excerpt,
-        content: fullPlain || excerpt,
-      });
-      if (ta?.title && hasTamil(ta.title)) {
-        title = ta.title;
-        excerpt = ta.excerpt || excerpt;
-        contentHtml = ta.contentHtml || contentHtml;
-        translated = true;
-        return true;
-      }
-      return false;
-    };
-    try {
-      const ok = await runTranslate();
-      if (!ok) {
-        // brief pause then one more attempt (rate-limit recovery)
-        await new Promise((r) => setTimeout(r, 1200));
-        await runTranslate();
-      }
-    } catch (err) {
-      console.warn('[RssIngest] Tamil translate failed:', err.message);
-    }
-    if (!translated) {
-      console.warn('[RssIngest] Tamil missing after retries — stored English:', title.slice(0, 80));
-    }
-  }
+  // No automatic English→Tamil on fetch. Convert one article at a time via
+  // Admin → Edit Article → “Convert to Tamil”.
+  const translated = false;
 
   return {
     title,
@@ -389,6 +361,13 @@ const buildArticlePayload = async (prepared, source) => {
   const slug = await generateSlug(title);
 
   const status = source.createAsStatus || ARTICLE_STATUS.DRAFT;
+  const aeo = buildRssAeoFields({
+    title,
+    excerpt,
+    content,
+    tags,
+    categoryHint: prepared.categoryHint || '',
+  });
   const payload = {
     title,
     slug,
@@ -412,7 +391,10 @@ const buildArticlePayload = async (prepared, source) => {
     twitterImage: featuredImage,
     aiSummary: excerpt,
     directAnswer: excerpt,
-    canonicalUrl: sourceUrl,
+    entities: aeo.entities,
+    aeoHeadings: aeo.aeoHeadings,
+    // Leave empty — Edit form / Convert fills https://www.thegreatindianews.com/...
+    canonicalUrl: '',
     sourceUrl,
     importSource: 'rss',
     importGuid: String(prepared.guid || sourceUrl || title).slice(0, 500),
@@ -462,10 +444,6 @@ export const ingestFeedSource = async (source, { userId } = {}) => {
         if (userId) payload.createdBy = userId;
         await Article.create(payload);
         counts.created += 1;
-        // Pace free translators between items during bulk fetch
-        if (source.translateToTamil !== false) {
-          await new Promise((r) => setTimeout(r, 500));
-        }
       } catch (err) {
         counts.errors += 1;
         console.warn('[RssIngest] item error:', err.message);

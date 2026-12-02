@@ -13,8 +13,8 @@ const rssFeedSourceSchema = new mongoose.Schema(
     fetchIntervalMinutes: { type: Number, default: 60, min: 15, max: 1440 },
     /** Pull full article text from the publisher page (not only RSS summary) */
     fetchFullContent: { type: Boolean, default: true },
-    /** Translate title/excerpt/content to Tamil via Gemini */
-    translateToTamil: { type: Boolean, default: true },
+    /** Legacy flag — auto translate on fetch is OFF; use Edit Article → Convert to Tamil */
+    translateToTamil: { type: Boolean, default: false },
     /** New items are created as DRAFT unless set to PUBLISHED */
     createAsStatus: {
       type: String,

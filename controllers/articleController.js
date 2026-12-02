@@ -3,9 +3,17 @@ import Article from '../models/Article.js';
 import Author from '../models/Author.js';
 import '../models/Category.js';
 import { sanitizeContent } from '../utils/sanitize.js';
-import { generateSlug, paginate } from '../utils/helpers.js';
+import { generateSlug, isTanglishSlug, paginate } from '../utils/helpers.js';
 import { ARTICLE_STATUS, ROLES } from '../config/constants.js';
 import { invalidateRssCache } from '../services/rssFeedService.js';
+import {
+  translateNewsToTamil,
+  translateTextToTamil,
+  translateHtmlToTamil,
+  hasTamil,
+  isMostlyEnglish,
+} from '../services/rssTranslateService.js';
+import { buildRssAeoFields } from '../utils/rssAeoFields.js';
 
 /** AUTHOR may set only these; publish/trash is admin-only after review */
 const AUTHOR_WRITABLE_STATUSES = [ARTICLE_STATUS.DRAFT, ARTICLE_STATUS.PENDING];
@@ -716,6 +724,308 @@ export const addLiveUpdate = async (req, res, next) => {
     await article.save();
 
     res.json({ success: true, data: article.liveUpdates });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** Manual English → Tamil for one article (Edit page “Convert to Tamil”).
+ *  Translates: title, excerpt, full Content, AEO/GEO, and SEO text fields.
+ */
+export const translateArticleToTamil = async (req, res, next) => {
+  try {
+    const article = await Article.findById(req.params.id);
+    if (!article) {
+      return res.status(404).json({ success: false, message: 'Article not found' });
+    }
+
+    if (!(await assertAuthorOwnsArticle(req.user, article))) {
+      return res.status(403).json({ success: false, message: 'Not allowed to edit this article' });
+    }
+
+    const titleIn = String(article.title || '').trim();
+    const excerptIn = String(article.excerpt || '').trim();
+    const contentIn = String(article.content || '').trim();
+
+    let convertedAny = false;
+
+    try {
+      // Title + excerpt (if still English)
+      if (!hasTamil(titleIn) || (excerptIn && isMostlyEnglish(excerptIn))) {
+        const ta = await translateNewsToTamil({
+          title: titleIn,
+          excerpt: excerptIn,
+          content: contentIn || excerptIn,
+          priority: true,
+        });
+        if (ta?.title && hasTamil(ta.title)) {
+          article.title = ta.title;
+          if (ta.excerpt) article.excerpt = ta.excerpt;
+          convertedAny = true;
+        } else if (!hasTamil(titleIn)) {
+          return res.status(422).json({
+            success: false,
+            message:
+              'Tamil conversion failed on title. Wait a minute and try again, or add Gemini credits in AI Studio.',
+          });
+        }
+      } else if (excerptIn && isMostlyEnglish(excerptIn)) {
+        article.excerpt = await translateTextToTamil(excerptIn, { priority: true });
+        convertedAny = true;
+      }
+
+      // Full Content — always when body still has English (even if title is Tamil)
+      if (contentIn && isMostlyEnglish(contentIn)) {
+        console.log(`[translate-tamil] Translating Content (${contentIn.length} html chars)`);
+        const htmlTa = await translateHtmlToTamil(contentIn, { priority: true });
+        // Accept any Tamil body that differs from English input (names/URLs may keep Latin)
+        if (htmlTa && hasTamil(htmlTa) && String(htmlTa).trim() !== contentIn) {
+          article.content = sanitizeContent(htmlTa);
+          convertedAny = true;
+        } else {
+          const taBody = await translateNewsToTamil({
+            title: article.title || titleIn,
+            excerpt: article.excerpt || excerptIn,
+            content: contentIn,
+            priority: true,
+          });
+          if (taBody?.contentHtml && hasTamil(taBody.contentHtml)) {
+            article.content = sanitizeContent(taBody.contentHtml);
+            convertedAny = true;
+          } else {
+            return res.status(422).json({
+              success: false,
+              message:
+                'Content could not be converted to Tamil. Wait a minute and try Convert to Tamil again.',
+            });
+          }
+        }
+      }
+
+      // AEO / GEO — backfill Entities + Question headings if RSS left them empty
+      if (!Array.isArray(article.entities) || article.entities.length === 0
+        || !Array.isArray(article.aeoHeadings) || article.aeoHeadings.length === 0) {
+        const seeded = buildRssAeoFields({
+          title: article.title || titleIn,
+          excerpt: article.excerpt || excerptIn,
+          content: article.content || contentIn,
+          tags: article.tags || [],
+        });
+        if (!article.entities?.length && seeded.entities.length) {
+          article.entities = seeded.entities;
+          convertedAny = true;
+        }
+        if (!article.aeoHeadings?.length && seeded.aeoHeadings.length) {
+          article.aeoHeadings = seeded.aeoHeadings;
+          convertedAny = true;
+        }
+      }
+
+      const aeoPairs = [
+        ['directAnswer', article.directAnswer],
+        ['aiSummary', article.aiSummary],
+      ];
+      for (const [key, val] of aeoPairs) {
+        const s = String(val || '').trim();
+        if (!s || hasTamil(s)) continue;
+        article[key] = await translateTextToTamil(s, { priority: true });
+        convertedAny = true;
+      }
+
+      if (Array.isArray(article.entities) && article.entities.length) {
+        const next = [];
+        for (const ent of article.entities) {
+          const s = String(ent || '').trim();
+          if (!s) continue;
+          next.push(hasTamil(s) ? s : await translateTextToTamil(s, { priority: true }));
+        }
+        if (next.some((v, i) => v !== String(article.entities[i] || '').trim())) {
+          article.entities = next;
+          convertedAny = true;
+        }
+      }
+
+      if (Array.isArray(article.aeoHeadings) && article.aeoHeadings.length) {
+        const next = [];
+        for (const h of article.aeoHeadings) {
+          const s = String(h || '').trim();
+          if (!s) continue;
+          next.push(hasTamil(s) ? s : await translateTextToTamil(s, { priority: true }));
+        }
+        article.aeoHeadings = next;
+        convertedAny = true;
+      }
+
+      if (Array.isArray(article.faqs) && article.faqs.length) {
+        for (const faq of article.faqs) {
+          if (faq.question && !hasTamil(faq.question)) {
+            faq.question = await translateTextToTamil(faq.question, { priority: true });
+            convertedAny = true;
+          }
+          if (faq.answer && !hasTamil(faq.answer)) {
+            faq.answer = await translateTextToTamil(faq.answer, { priority: true });
+            convertedAny = true;
+          }
+        }
+      }
+
+      // SEO (+ social meta)
+      const seoKeys = [
+        'seoTitle',
+        'metaDescription',
+        'focusKeyword',
+        'ogTitle',
+        'ogDescription',
+        'twitterTitle',
+        'twitterDescription',
+        'imageAlt',
+        'imageCaption',
+      ];
+      for (const key of seoKeys) {
+        const s = String(article[key] || '').trim();
+        if (!s || hasTamil(s)) continue;
+        article[key] = await translateTextToTamil(s, { priority: true });
+        convertedAny = true;
+      }
+
+      if (Array.isArray(article.secondaryKeywords) && article.secondaryKeywords.length) {
+        const next = [];
+        for (const kw of article.secondaryKeywords) {
+          const s = String(kw || '').trim();
+          if (!s) continue;
+          next.push(hasTamil(s) ? s : await translateTextToTamil(s, { priority: true }));
+        }
+        article.secondaryKeywords = next;
+        convertedAny = true;
+      }
+    } catch (err) {
+      console.warn('[translate-tamil]', err.message);
+      return res.status(502).json({
+        success: false,
+        message: `Tamil conversion error: ${err.message || 'translator unavailable'}`,
+      });
+    }
+
+    if (
+      !convertedAny &&
+      hasTamil(article.title) &&
+      !isMostlyEnglish(article.content || article.excerpt || '')
+    ) {
+      const populated = await Article.findById(article._id)
+        .populate('category author district')
+        .lean();
+      return res.json({
+        success: true,
+        message: 'Article is already in Tamil',
+        data: populated,
+        alreadyTamil: true,
+      });
+    }
+
+    if (!hasTamil(article.title) && !hasTamil(article.content || '')) {
+      return res.status(422).json({
+        success: false,
+        message:
+          'Tamil conversion failed. Wait a minute and try again, or add Gemini credits in AI Studio.',
+      });
+    }
+
+    // Keep good English slug — never rebuild from Tamil (avoids Tanglish).
+    // Only regenerate if missing, non-ASCII, or Tanglish.
+    const currentSlug = String(article.slug || '');
+    const needsEnglishSlug =
+      !currentSlug ||
+      /[^\x00-\x7f]/.test(currentSlug) ||
+      isTanglishSlug(currentSlug) ||
+      !/[a-z]/i.test(currentSlug);
+
+    if (needsEnglishSlug) {
+      try {
+        const slugSource =
+          (article.seoTitle && !hasTamil(article.seoTitle) && article.seoTitle) ||
+          (article.focusKeyword && !hasTamil(article.focusKeyword) && article.focusKeyword) ||
+          article.title;
+        article.slug = await generateSlug(slugSource, article._id);
+      } catch {
+        /* keep existing slug */
+      }
+    }
+
+    const tags = Array.isArray(article.tags) ? [...article.tags] : [];
+    for (const t of ['தமிழ்', 'tamil']) {
+      if (!tags.some((x) => String(x).toLowerCase() === t.toLowerCase())) tags.push(t);
+    }
+    article.tags = tags.slice(0, 20);
+
+    // Auto canonical (public site URL) + keywords from title
+    const rawSite = String(process.env.PUBLIC_SITE_URL || process.env.CLIENT_URL || '')
+      .split(',')[0]
+      .trim()
+      .replace(/\/$/, '');
+    const publicOrigin =
+      rawSite && !/localhost|127\.0\.0\.1/i.test(rawSite)
+        ? rawSite
+        : 'https://www.thegreatindianews.com';
+
+    let catSlug = '';
+    try {
+      await article.populate('category');
+      catSlug = article.category?.slug || '';
+    } catch {
+      /* ignore */
+    }
+    const path = catSlug && article.slug
+      ? `/${catSlug}/${article.slug}`
+      : article.slug
+        ? `/news/${article.slug}`
+        : '/';
+    article.canonicalUrl = `${publicOrigin}${path}`;
+
+    const titleWords = String(article.title || '')
+      .split(/[\s,|/–—:·.•\-_/\\()[\]{}]+/u)
+      .map((w) => w.trim())
+      .filter((w) => w.length > 1);
+    if (!article.focusKeyword) {
+      article.focusKeyword = titleWords.slice(0, 3).join(' ') || 'தமிழ் செய்தி';
+    }
+    const catName = article.category?.nameTamil || article.category?.name || '';
+    const kw = [
+      ...new Set(
+        [
+          catName,
+          'தமிழ் செய்தி',
+          'Tamil news',
+          'The Great India News',
+          'Tamil Nadu',
+          ...tags.slice(0, 6),
+          ...titleWords.slice(0, 8),
+        ].filter(Boolean)
+      ),
+    ].slice(0, 12);
+    article.secondaryKeywords = kw;
+    if (!article.seoTitle) article.seoTitle = String(article.title || '').slice(0, 110);
+    if (!article.metaDescription) {
+      article.metaDescription = String(article.excerpt || article.title || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 160);
+    }
+    if (!article.ogTitle) article.ogTitle = article.seoTitle;
+    if (!article.ogDescription) article.ogDescription = article.metaDescription;
+
+    await article.save();
+    invalidateRssCache();
+
+    const populated = await Article.findById(article._id)
+      .populate('category author district')
+      .lean();
+
+    res.json({
+      success: true,
+      message: 'Converted to Tamil (content, AEO/GEO, SEO URL + keywords)',
+      data: populated,
+    });
   } catch (error) {
     next(error);
   }

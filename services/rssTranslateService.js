@@ -18,6 +18,18 @@ const plain = (html = '') =>
     .replace(/\s+/g, ' ')
     .trim();
 
+/** True when text still has substantial English (Content must be translated). */
+const isMostlyEnglish = (htmlOrText = '') => {
+  const t = plain(htmlOrText);
+  if (!t || t.length < 8) return false;
+  const tamil = (t.match(/[\u0B80-\u0BFF]/g) || []).length;
+  const latin = (t.match(/[A-Za-z]/g) || []).length;
+  if (latin < 12) return false;
+  // Any meaningful English left → still needs convert
+  if (!tamil) return true;
+  return latin >= tamil;
+};
+
 const toHtmlParagraphs = (text = '') => {
   const parts = String(text)
     .split(/\n{2,}|\r\n{2,}/)
@@ -41,33 +53,90 @@ const enqueueFree = (fn) => {
   return run;
 };
 
-const translateChunkGoogle = async (text) => {
-  const q = String(text || '').trim();
-  if (!q) return '';
-  if (hasTamil(q)) return q;
-  const chunk = q.slice(0, 900);
+/** Parse common Google translate JSON shapes into a Tamil string */
+const parseGoogleTranslatePayload = (data) => {
+  if (!data) return '';
+  // clients5 dict-chrome-ex: ["tamil…"] or [["tamil…","en"]]
+  if (Array.isArray(data)) {
+    if (typeof data[0] === 'string') return data[0].trim();
+    if (Array.isArray(data[0]) && typeof data[0][0] === 'string') {
+      // gtx: [[["ta","en",…],…],…]  OR clients5 nested
+      if (Array.isArray(data[0][0])) {
+        return data[0]
+          .map((row) => (Array.isArray(row) ? row[0] : ''))
+          .filter(Boolean)
+          .join('')
+          .trim();
+      }
+      return String(data[0][0] || '').trim();
+    }
+  }
+  return '';
+};
+
+const translateChunkGoogleClients5 = async (text) => {
+  const chunk = String(text || '').trim().slice(0, 900);
+  if (!chunk) return '';
+  const url =
+    'https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=en&tl=ta&q=' +
+    encodeURIComponent(chunk);
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(20000),
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      Accept: 'application/json,text/plain,*/*',
+    },
+  });
+  if (!res.ok) return '';
+  const data = await res.json().catch(() => null);
+  const out = parseGoogleTranslatePayload(data);
+  return hasTamil(out) ? out : '';
+};
+
+const translateChunkGoogleGtx = async (text) => {
+  const chunk = String(text || '').trim().slice(0, 900);
+  if (!chunk) return '';
   const url =
     'https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ta&dt=t&q=' +
     encodeURIComponent(chunk);
   const res = await fetch(url, {
     signal: AbortSignal.timeout(20000),
-    headers: { 'User-Agent': 'Mozilla/5.0 GreatIndiaNews/1.0' },
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    },
   });
   if (!res.ok) return '';
   const data = await res.json().catch(() => null);
-  if (!Array.isArray(data?.[0])) return '';
-  const out = data[0]
-    .map((row) => (Array.isArray(row) ? row[0] : ''))
-    .filter(Boolean)
-    .join('')
-    .trim();
+  const out = parseGoogleTranslatePayload(data);
   return hasTamil(out) ? out : '';
+};
+
+const translateChunkGoogle = async (text) => {
+  const q = String(text || '').trim();
+  if (!q) return '';
+  if (hasTamil(q) && !isMostlyEnglish(q)) return q;
+  // Prefer clients5 — gtx is often 429 after bulk RSS/gov usage
+  try {
+    const a = await translateChunkGoogleClients5(q);
+    if (a) return a;
+  } catch (err) {
+    console.warn('[RssTranslate] Google clients5:', err.message);
+  }
+  try {
+    const b = await translateChunkGoogleGtx(q);
+    if (b) return b;
+  } catch (err) {
+    console.warn('[RssTranslate] Google gtx:', err.message);
+  }
+  return '';
 };
 
 const translateChunkMyMemory = async (text) => {
   const q = String(text || '').trim();
   if (!q) return '';
-  if (hasTamil(q)) return q;
+  if (hasTamil(q) && !isMostlyEnglish(q)) return q;
   const chunk = q.slice(0, 450);
   const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunk)}&langpair=en|ta`;
   const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
@@ -77,18 +146,19 @@ const translateChunkMyMemory = async (text) => {
   return hasTamil(out) ? out : '';
 };
 
-const translateChunkFree = async (text, { retries = 2 } = {}) => {
+const translateChunkFree = async (text, { retries = 2, priority = false } = {}) => {
   const q = String(text || '').trim();
   if (!q) return '';
-  if (hasTamil(q)) return q;
+  // Skip only when chunk is already Tamil-dominant (mixed English still translates)
+  if (hasTamil(q) && !isMostlyEnglish(q)) return q;
 
-  return enqueueFree(async () => {
+  const run = async () => {
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       try {
         const g = await translateChunkGoogle(q);
         if (g) return g;
       } catch (err) {
-        console.warn('[RssTranslate] Google gtx:', err.message);
+        console.warn('[RssTranslate] Google:', err.message);
       }
       try {
         const m = await translateChunkMyMemory(q);
@@ -96,16 +166,21 @@ const translateChunkFree = async (text, { retries = 2 } = {}) => {
       } catch (err) {
         console.warn('[RssTranslate] MyMemory:', err.message);
       }
-      if (attempt < retries) await sleep(600 * (attempt + 1));
+      if (attempt < retries) await sleep(800 * (attempt + 1));
     }
     return '';
-  });
+  };
+
+  // Manual Convert to Tamil should not wait behind bulk gov/RSS queue
+  if (priority) return run();
+  return enqueueFree(run);
 };
 
-const translateLongFree = async (text, { maxChars = 3500, pauseMs = 400 } = {}) => {
+const translateLongFree = async (text, { maxChars = 3500, pauseMs = 400, priority = false } = {}) => {
   const full = String(text || '').trim();
   if (!full) return '';
-  if (hasTamil(full)) return full;
+  // Skip only when text is already Tamil-dominant
+  if (hasTamil(full) && !isMostlyEnglish(full)) return full;
 
   const limited = full.slice(0, maxChars);
   const sentences = limited.match(/[^.!?\n]+[.!?\n]+|[^.!?\n]+$/g) || [limited];
@@ -124,7 +199,7 @@ const translateLongFree = async (text, { maxChars = 3500, pauseMs = 400 } = {}) 
 
   const parts = [];
   for (let i = 0; i < chunks.length; i += 1) {
-    const ta = await translateChunkFree(chunks[i]);
+    const ta = await translateChunkFree(chunks[i], { priority });
     if (ta) parts.push(ta);
     if (i < chunks.length - 1) await sleep(pauseMs);
   }
@@ -213,29 +288,31 @@ ${contentPlain || excerptIn}`;
   };
 };
 
-const translateWithFreeFallback = async ({ titleIn, excerptIn, contentPlain }) => {
+const translateWithFreeFallback = async ({ titleIn, excerptIn, contentPlain, priority = false }) => {
   // Title first (must succeed for list UI)
-  let title = await translateChunkFree(titleIn, { retries: 3 });
+  let title = await translateChunkFree(titleIn, { retries: 3, priority });
   if (!hasTamil(title)) {
     await sleep(800);
-    title = await translateChunkFree(titleIn, { retries: 2 });
+    title = await translateChunkFree(titleIn, { retries: 2, priority });
   }
   if (!hasTamil(title)) {
     console.warn('[RssTranslate] Free translators failed on title — keeping English');
     return null;
   }
 
-  await sleep(300);
+  await sleep(priority ? 200 : 300);
   let excerpt = await translateLongFree(excerptIn || contentPlain.slice(0, 500), {
     maxChars: 500,
-    pauseMs: 350,
+    pauseMs: priority ? 200 : 350,
+    priority,
   });
   if (!hasTamil(excerpt)) excerpt = title;
 
-  await sleep(300);
+  await sleep(priority ? 200 : 300);
   let content = await translateLongFree(contentPlain || excerptIn, {
-    maxChars: 2800,
-    pauseMs: 400,
+    maxChars: priority ? 12000 : 2800,
+    pauseMs: priority ? 250 : 400,
+    priority,
   });
   if (!hasTamil(content)) content = excerpt;
 
@@ -247,15 +324,21 @@ const translateWithFreeFallback = async ({ titleIn, excerptIn, contentPlain }) =
 };
 
 /**
+ * @param {{ title?: string, excerpt?: string, content?: string, priority?: boolean }} opts
  * @returns {Promise<null|{ title: string, excerpt: string, contentHtml: string }>}
  */
-export const translateNewsToTamil = async ({ title = '', excerpt = '', content = '' } = {}) => {
+export const translateNewsToTamil = async ({
+  title = '',
+  excerpt = '',
+  content = '',
+  priority = false,
+} = {}) => {
   const titleIn = String(title || '').trim();
   const excerptIn = String(excerpt || '').trim();
   const contentPlain = plain(content).slice(0, 20000);
 
-  // Already Tamil — skip API
-  if (hasTamil(titleIn) && hasTamil(contentPlain || excerptIn)) {
+  // Fully Tamil (title + body) — skip API
+  if (hasTamil(titleIn) && contentPlain && !isMostlyEnglish(contentPlain) && hasTamil(contentPlain)) {
     return {
       title: titleIn,
       excerpt: excerptIn || contentPlain.slice(0, 280),
@@ -263,17 +346,34 @@ export const translateNewsToTamil = async ({ title = '', excerpt = '', content =
     };
   }
 
-  // Title already Tamil but body English — translate body only via free path
-  if (hasTamil(titleIn) && contentPlain && !hasTamil(contentPlain)) {
+  // Title already Tamil but body still English — translate body only
+  if (hasTamil(titleIn) && contentPlain && isMostlyEnglish(contentPlain)) {
     try {
       const body = await translateWithFreeFallback({
         titleIn,
-        excerptIn: excerptIn || contentPlain.slice(0, 280),
+        excerptIn: (excerptIn && !isMostlyEnglish(excerptIn) ? excerptIn : '') || contentPlain.slice(0, 280),
         contentPlain,
+        priority,
       });
       if (body) return { ...body, title: titleIn };
     } catch (err) {
       console.warn('[RssTranslate] body-only free translate:', err.message);
+    }
+  }
+
+  // Manual Convert: prefer free Google clients5 first (Gemini often out of credits)
+  if (priority) {
+    try {
+      console.log('[RssTranslate] Priority free en→ta (clients5)');
+      const freeFirst = await translateWithFreeFallback({
+        titleIn,
+        excerptIn,
+        contentPlain,
+        priority: true,
+      });
+      if (freeFirst?.title && hasTamil(freeFirst.title)) return freeFirst;
+    } catch (err) {
+      console.warn('[RssTranslate] Priority free failed:', err.message);
     }
   }
 
@@ -286,13 +386,116 @@ export const translateNewsToTamil = async ({ title = '', excerpt = '', content =
 
   try {
     console.log('[RssTranslate] Free en→ta (Google/MyMemory)');
-    return await translateWithFreeFallback({ titleIn, excerptIn, contentPlain });
+    return await translateWithFreeFallback({ titleIn, excerptIn, contentPlain, priority });
   } catch (err) {
     console.warn('[RssTranslate] Free fallback failed:', err.message);
     return null;
   }
 };
 
-export { hasTamil };
+/** Translate a single plain-text field (skip if empty or already Tamil-dominant). */
+export const translateTextToTamil = async (text, { priority = true } = {}) => {
+  const q = String(text || '').trim();
+  if (!q) return '';
+  if (hasTamil(q) && !isMostlyEnglish(q)) return q;
+  const out = await translateLongFree(q, {
+    maxChars: Math.min(4000, Math.max(500, q.length + 50)),
+    pauseMs: priority ? 200 : 350,
+    priority,
+  });
+  return hasTamil(out) ? out : q;
+};
 
-export default { translateNewsToTamil, hasTamil };
+/**
+ * Translate full HTML Content to Tamil.
+ * Always runs when body is mostly English — even if title/excerpt already Tamil.
+ */
+export const translateHtmlToTamil = async (html, { priority = true } = {}) => {
+  const raw = String(html || '').trim();
+  if (!raw) return '';
+  const plainBody = plain(raw);
+  if (!plainBody) return raw;
+  // Skip only when body is already predominantly Tamil
+  if (!isMostlyEnglish(plainBody) && hasTamil(plainBody)) return raw;
+
+  console.log(
+    `[RssTranslate] Content HTML → Tamil (${plainBody.length} chars, blocks…)`
+  );
+
+  const blockRe = /<(p|h[1-6]|li|blockquote|div)(\s[^>]*)?>([\s\S]*?)<\/\1>/gi;
+  const matches = [...raw.matchAll(blockRe)];
+
+  // Prefer full plain translate for reliability on long RSS HTML
+  const taFull = await translateLongFree(plainBody, {
+    maxChars: priority ? 16000 : 2800,
+    pauseMs: priority ? 200 : 400,
+    priority,
+  });
+  if (hasTamil(taFull) && taFull.length > 20) {
+    return toHtmlParagraphs(taFull);
+  }
+
+  if (matches.length === 0) {
+    return hasTamil(taFull) ? toHtmlParagraphs(taFull) : raw;
+  }
+
+  let cursor = 0;
+  let out = '';
+  let translatedBlocks = 0;
+  for (const m of matches) {
+    const full = m[0];
+    const tag = m[1];
+    const attrs = m[2] || '';
+    const inner = m[3] || '';
+    const start = m.index ?? 0;
+    out += raw.slice(cursor, start);
+    cursor = start + full.length;
+
+    const innerPlain = plain(inner);
+    if (!innerPlain || (!isMostlyEnglish(innerPlain) && hasTamil(innerPlain))) {
+      out += full;
+      continue;
+    }
+    // Long paragraphs: chunk
+    let ta = '';
+    if (innerPlain.length > 850) {
+      ta = await translateLongFree(innerPlain, {
+        maxChars: 4000,
+        pauseMs: 180,
+        priority,
+      });
+    } else {
+      ta = await translateChunkFree(innerPlain, { retries: 3, priority });
+    }
+    if (ta && hasTamil(ta)) {
+      out += `<${tag}${attrs}>${ta}</${tag}>`;
+      translatedBlocks += 1;
+    } else {
+      out += full;
+    }
+    if (priority) await sleep(120);
+  }
+  out += raw.slice(cursor);
+
+  if (translatedBlocks === 0 && isMostlyEnglish(out)) {
+    // Last resort: whole body again
+    const again = await translateLongFree(plainBody, {
+      maxChars: 16000,
+      pauseMs: 200,
+      priority: true,
+    });
+    if (hasTamil(again)) return toHtmlParagraphs(again);
+  }
+
+  return out;
+};
+
+export { hasTamil, isMostlyEnglish };
+
+export default {
+  translateNewsToTamil,
+  translateTextToTamil,
+  translateHtmlToTamil,
+  hasTamil,
+  isMostlyEnglish,
+};

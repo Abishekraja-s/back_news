@@ -21,11 +21,37 @@ const stripHtml = (s = '') =>
     .replace(/\s+/g, ' ')
     .trim();
 
+const stripImageQuery = (u = '') => {
+  try {
+    const parsed = new URL(u);
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return String(u || '').split('?')[0].split('#')[0];
+  }
+};
+
+/** Public site (article canonical / page links) */
 const getSiteUrl = () =>
-  (process.env.CLIENT_URL || 'https://thegreatindianews.netlify.app')
+  (process.env.PUBLIC_SITE_URL || process.env.CLIENT_URL || 'https://www.thegreatindianews.com')
     .split(',')[0]
     .trim()
     .replace(/\/$/, '');
+
+/**
+ * Host that serves Netlify /og/img proxy.
+ * www must be attached to the Netlify site for /og/*; until then use netlify.app.
+ */
+const getOgProxyHost = () => {
+  const fromEnv = String(process.env.OG_PROXY_HOST || '').trim().replace(/\/$/, '');
+  // Never use www — /og/img 404s until custom domain DNS points at Netlify
+  if (fromEnv && /thegreatindianews\.com/i.test(fromEnv) && !/netlify\.app/i.test(fromEnv)) {
+    return 'https://thegreatindianews.netlify.app';
+  }
+  if (fromEnv) return fromEnv;
+  return 'https://thegreatindianews.netlify.app';
+};
 
 const getApiPublicUrl = (req) => {
   const fromEnv = (
@@ -50,10 +76,22 @@ const toBase64Url = (s) =>
     .replace(/\//g, '_')
     .replace(/=+$/g, '');
 
+const isWeakImage = (u = '') => !u || /default-og-image\.jpg/i.test(u);
+
+/** Prefer real featuredImage over default ogImage; picsum is proxied via /og/img. */
+const pickShareImage = (ogImage, featuredImage) => {
+  const og = String(ogImage || '').trim();
+  const feat = String(featuredImage || '').trim();
+  if (feat && !isWeakImage(feat)) return feat;
+  if (og && !isWeakImage(og)) return og;
+  if (feat) return feat;
+  return og;
+};
+
 /** Absolute HTTPS image URL for WhatsApp / Facebook / Telegram crawlers */
 export const toAbsoluteImageUrl = (image, req, seed = 'news') => {
-  const site = getSiteUrl();
-  const fallback = `${site}/assets/images/default-og-image.jpg`;
+  const ogHost = getOgProxyHost();
+  const fallback = `${ogHost}/assets/images/default-og-image.jpg`;
   if (!image || !String(image).trim()) return fallback;
   let img = String(image).trim();
   if (/^http:\/\//i.test(img)) img = img.replace(/^http:/i, 'https:');
@@ -64,11 +102,15 @@ export const toAbsoluteImageUrl = (image, req, seed = 'news') => {
     const api = getApiPublicUrl(req);
     img = img.startsWith('/') ? `${api}${img}` : `${api}/${img}`;
   }
+  // WhatsApp often rejects og:image URLs with query strings
+  img = stripImageQuery(img);
+  // Never use www for /og/img (404 until DNS → Netlify)
+  img = img.replace(/https?:\/\/(www\.)?thegreatindianews\.com/gi, ogHost);
   if (!img.startsWith('https://')) return fallback;
-  // Same-origin path proxy (no ?query) — WhatsApp can fetch picsum/CDN via our domain
-  if (img.startsWith(site)) return img;
+  if (img.startsWith(ogHost)) return img;
   if (img.includes('onrender.com') && !/picsum\.photos/i.test(img)) return img;
-  return `${site}/og/img/${toBase64Url(img)}.jpg`;
+  // Proxy third-party (incl. picsum/tv9) via Netlify — path token, no ?query
+  return `${ogHost}/og/img/${toBase64Url(img)}.jpg`;
 };
 
 const BOT_RE =
@@ -146,7 +188,11 @@ const resolveShareMeta = async (slug, req) => {
     return {
       title,
       description,
-      image: toAbsoluteImageUrl(article.ogImage || article.featuredImage, req, article.slug),
+      image: toAbsoluteImageUrl(
+        pickShareImage(article.ogImage, article.featuredImage),
+        req,
+        article.slug
+      ),
       slug: article.slug,
       url: pageUrl,
     };
@@ -185,7 +231,9 @@ export const shareNewsArticle = async (req, res, next) => {
     const ua = req.get('user-agent') || '';
     const isBot = BOT_RE.test(ua);
     const site = getSiteUrl();
-    const shareUrl = `${site}/og/news/${encodeURIComponent(meta.slug)}`;
+    const ogHost = getOgProxyHost();
+    // Prefer Netlify OG URL for og:url (WhatsApp fails on onrender.com previews)
+    const shareUrl = `${ogHost}/og/news/${encodeURIComponent(meta.slug)}`;
 
     res
       .status(200)
@@ -197,7 +245,7 @@ export const shareNewsArticle = async (req, res, next) => {
             title: meta.title,
             description: meta.description,
             image: meta.image,
-            pageUrl: meta.url,
+            pageUrl: meta.url || `${site}/news/${meta.slug}`,
             shareUrl,
             siteName: SITE_NAME,
           },
@@ -229,7 +277,7 @@ export const shareNewsMeta = async (req, res, next) => {
           'og:title': meta.title,
           'og:description': meta.description,
           'og:image': meta.image,
-          'og:url': meta.url,
+          'og:url': `${getOgProxyHost()}/og/news/${encodeURIComponent(meta.slug)}`,
           'og:type': 'article',
           'og:site_name': SITE_NAME,
         },

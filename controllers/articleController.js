@@ -3,7 +3,7 @@ import Article from '../models/Article.js';
 import Author from '../models/Author.js';
 import '../models/Category.js';
 import { sanitizeContent } from '../utils/sanitize.js';
-import { generateSlug, isTanglishSlug, paginate } from '../utils/helpers.js';
+import { generateSlug, isTanglishSlug, paginate, findBySlugFlexible } from '../utils/helpers.js';
 import { ARTICLE_STATUS, ROLES } from '../config/constants.js';
 import { invalidateRssCache } from '../services/rssFeedService.js';
 import {
@@ -208,10 +208,15 @@ export const getArticles = async (req, res, next) => {
 
 export const getArticleBySlug = async (req, res, next) => {
   try {
-    const article = await Article.findOne({
-      slug: req.params.slug,
-      ...getPublishedQuery(),
-    }).populate(populateFields);
+    // Exact first, then near-miss Tanglish (nnnn vs nnn) so OG/share URLs still resolve
+    let article = await findBySlugFlexible(
+      Article,
+      req.params.slug,
+      getPublishedQuery()
+    );
+    if (article) {
+      article = await Article.findById(article._id).populate(populateFields);
+    }
 
     if (!article) {
       return res.status(404).json({ success: false, message: 'Article not found' });

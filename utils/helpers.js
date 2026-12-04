@@ -95,6 +95,82 @@ const uniqueArticleSlug = async (baseSlug, excludeId = null) => {
   return `${baseSlug}-${counter}`;
 };
 
+/** Collapse aaa→aa so Tanglish typos (nnnn vs nnn) still match. */
+export const collapseSlugRepeats = (s = '') =>
+  String(s || '')
+    .toLowerCase()
+    .replace(/(.)\1{2,}/g, '$1$1');
+
+/** Tiny Levenshtein for near-miss Tanglish share URLs (≤120 chars). */
+export const slugEditDistance = (a = '', b = '') => {
+  const s = String(a);
+  const t = String(b);
+  if (s === t) return 0;
+  if (!s.length) return t.length;
+  if (!t.length) return s.length;
+  const rows = Array.from({ length: s.length + 1 }, () => new Array(t.length + 1).fill(0));
+  for (let i = 0; i <= s.length; i++) rows[i][0] = i;
+  for (let j = 0; j <= t.length; j++) rows[0][j] = j;
+  for (let i = 1; i <= s.length; i++) {
+    for (let j = 1; j <= t.length; j++) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      rows[i][j] = Math.min(
+        rows[i - 1][j] + 1,
+        rows[i][j - 1] + 1,
+        rows[i - 1][j - 1] + cost
+      );
+    }
+  }
+  return rows[s.length][t.length];
+};
+
+/**
+ * Exact slug, then near-miss (prefix / collapsed repeats) for WhatsApp OG shares.
+ * Tanglish slugs often differ by one duplicated letter after OCR/copy.
+ */
+export const findBySlugFlexible = async (Model, rawSlug, extraFilter = {}, queryOpts = {}) => {
+  const slug = decodeURIComponent(String(rawSlug || '').trim());
+  if (!slug) return null;
+
+  const exact = await Model.findOne({ slug, ...extraFilter }, null, queryOpts);
+  if (exact) return exact;
+
+  if (slug.length < 20) return null;
+
+  // Short stable prefix (before Tanglish letter-run typos diverge)
+  const stablePrefix = slug.slice(0, 12);
+  const candidates = await Model.find(
+    {
+      ...extraFilter,
+      slug: { $regex: `^${escapeRegex(stablePrefix)}` },
+    },
+    null,
+    queryOpts
+  )
+    .limit(40)
+    .exec();
+
+  if (!candidates?.length) return null;
+
+  const wantNorm = collapseSlugRepeats(slug);
+  let best = null;
+  let bestScore = Infinity;
+  for (const row of candidates) {
+    const cand = String(row.slug || '');
+    if (cand === slug) return row;
+    const dist = slugEditDistance(collapseSlugRepeats(cand), wantNorm);
+    const score = dist + Math.abs(cand.length - slug.length) * 0.05;
+    if (score < bestScore) {
+      bestScore = score;
+      best = row;
+    }
+  }
+
+  // Allow small typos (1–4 edits on collapsed form) for long Tanglish slugs
+  if (best && bestScore <= 4) return best;
+  return null;
+};
+
 export const generateSlug = async (title, excludeId = null) => {
   const text = String(title || '').trim();
   let englishSource = text;

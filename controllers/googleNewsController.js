@@ -9,7 +9,7 @@ import {
 } from '../services/googleNewsTextUtils.js';
 import { enrichArticleFromUrl, enrichRssItem } from '../services/articleEnrichmentService.js';
 import { isGenericGoogleImage, isGenericGoogleDescription } from '../services/googleNewsContentFilter.js';
-import { generateGoogleNewsSlug } from '../utils/helpers.js';
+import { generateGoogleNewsSlug, findBySlugFlexible } from '../utils/helpers.js';
 
 const DEFAULT_CONFIG = {
   key: 'default',
@@ -567,7 +567,7 @@ export const getPublicList = async (req, res, next) => {
 
 export const getPublicBySlug = async (req, res, next) => {
   try {
-    const item = await GoogleNewsItem.findOne({ slug: req.params.slug, ...publishedFilter });
+    const item = await findBySlugFlexible(GoogleNewsItem, req.params.slug, publishedFilter);
     if (!item) return res.status(404).json({ success: false, message: 'News not found' });
 
     item.views += 1;

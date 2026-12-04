@@ -304,21 +304,24 @@ export const proxyShareImage = async (req, res) => {
       buf[10] === 0x42 &&
       buf[11] === 0x50;
 
+    // Always JPEG for WhatsApp (URL ends in .jpg; PNG/WebP bodies get dropped)
     let contentType = 'image/jpeg';
-    if (isWebp || (!isJpeg && !isPng)) {
+    if (!isJpeg) {
       try {
         const sharp = (await import('sharp')).default;
-        buf = await sharp(buf).jpeg({ quality: 85, mozjpeg: true }).toBuffer();
+        buf = await sharp(buf)
+          .rotate()
+          .resize({ width: 1200, height: 630, fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 85, mozjpeg: true })
+          .toBuffer();
         contentType = 'image/jpeg';
       } catch {
         if (isPng) contentType = 'image/png';
         else if (isWebp) contentType = 'image/webp';
-        else if (!isJpeg) {
+        else {
           return res.status(415).type('text').send('Not an image');
         }
       }
-    } else if (isPng) {
-      contentType = 'image/png';
     }
 
     res.setHeader('Content-Type', contentType);

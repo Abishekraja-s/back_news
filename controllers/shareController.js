@@ -258,6 +258,78 @@ export const shareNewsArticle = async (req, res, next) => {
   }
 };
 
+/**
+ * GET /api/share/img?url= — fetch publisher image as JPEG for Netlify OG proxy.
+ * Used when CDNs block Netlify IPs (e.g. c.ndtvimg.com → 403) or return WebP.
+ */
+export const proxyShareImage = async (req, res) => {
+  const raw = String(req.query.url || '').trim();
+  let target;
+  try {
+    target = new URL(raw);
+  } catch {
+    return res.status(400).type('text').send('Invalid url');
+  }
+  if (!/^https?:$/i.test(target.protocol)) {
+    return res.status(400).type('text').send('Only http(s) allowed');
+  }
+
+  try {
+    const referer = `${target.origin}/`;
+    const upstream = await fetch(target.toString(), {
+      headers: {
+        Accept: 'image/jpeg,image/png,image/*;q=0.8,*/*;q=0.5',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        Referer: referer,
+      },
+      redirect: 'follow',
+    });
+    if (!upstream.ok) {
+      return res.status(upstream.status).type('text').send('Upstream image error');
+    }
+
+    let buf = Buffer.from(await upstream.arrayBuffer());
+    const isJpeg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isPng =
+      buf.length >= 4 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    const isWebp =
+      buf.length >= 12 &&
+      buf[0] === 0x52 &&
+      buf[1] === 0x49 &&
+      buf[2] === 0x46 &&
+      buf[3] === 0x46 &&
+      buf[8] === 0x57 &&
+      buf[9] === 0x45 &&
+      buf[10] === 0x42 &&
+      buf[11] === 0x50;
+
+    let contentType = 'image/jpeg';
+    if (isWebp || (!isJpeg && !isPng)) {
+      try {
+        const sharp = (await import('sharp')).default;
+        buf = await sharp(buf).jpeg({ quality: 85, mozjpeg: true }).toBuffer();
+        contentType = 'image/jpeg';
+      } catch {
+        if (isPng) contentType = 'image/png';
+        else if (isWebp) contentType = 'image/webp';
+        else if (!isJpeg) {
+          return res.status(415).type('text').send('Not an image');
+        }
+      }
+    } else if (isPng) {
+      contentType = 'image/png';
+    }
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    return res.status(200).send(buf);
+  } catch (err) {
+    return res.status(502).type('text').send(`Proxy failed: ${err.message}`);
+  }
+};
+
 /** GET /api/share/news/:slug/meta — JSON for edge / debugging */
 export const shareNewsMeta = async (req, res, next) => {
   try {

@@ -18,6 +18,7 @@ import {
   deleteArticle,
   addLiveUpdate,
   translateArticleToTamil,
+  suggestSlug,
   getDashboardStats,
 } from '../controllers/articleController.js';
 import { protect, authorize } from '../middleware/auth.js';
@@ -41,6 +42,7 @@ router.get('/:slug/related', getRelated);
 router.get('/slug/:slug', getArticleBySlug);
 
 router.get('/', protect, authorize(...writers), getArticles);
+router.post('/suggest-slug', protect, authorize(...writers), suggestSlug);
 router.get('/:id', protect, authorize(...writers), getArticleById);
 router.post('/', protect, authorize(...writers), createArticle);
 router.put('/:id', protect, authorize(...writers), updateArticle);

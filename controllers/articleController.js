@@ -596,6 +596,21 @@ export const getRelated = async (req, res, next) => {
   }
 };
 
+/** Suggest English-only slug from title (translates Tamil → English, never Tanglish). */
+export const suggestSlug = async (req, res, next) => {
+  try {
+    const title = String(req.body?.title || req.query?.title || '').trim();
+    if (!title) {
+      return res.status(400).json({ success: false, message: 'Title is required' });
+    }
+    const excludeId = req.body?.excludeId || req.query?.excludeId || null;
+    const slug = await generateSlug(title, excludeId);
+    res.json({ success: true, data: { slug } });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const createArticle = async (req, res, next) => {
   try {
     const data = applyArticleFlags(

@@ -93,7 +93,7 @@ export const DEFAULT_AEO_CONFIG = {
   geminiLanguage: 'ta',
   geminiThinkingLevel: 'medium',
   geminiTemperature: 0.7,
-  geminiMaxOutputTokens: 4096,
+  geminiMaxOutputTokens: 8192,
   modules: {
     dashboard: true,
     globalSeo: true,

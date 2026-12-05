@@ -176,6 +176,77 @@ const extractBalancedJsonObject = (text = '') => {
   return null;
 };
 
+/** Best-effort close of truncated JSON objects (common when maxOutputTokens is hit). */
+const repairTruncatedJsonObject = (text = '') => {
+  let s = String(text || '').trim();
+  const start = s.indexOf('{');
+  if (start === -1) return null;
+  s = s.slice(start);
+
+  // Drop trailing incomplete string fragment after last complete key/value
+  // e.g. `"content": "<p>half…`  → trim back to last comma/brace
+  let inString = false;
+  let escape = false;
+  let lastSafe = -1;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (!inString && (ch === ',' || ch === '{' || ch === '[' || ch === '}' || ch === ']')) {
+      lastSafe = i;
+    }
+  }
+  if (inString && lastSafe > 0) {
+    s = s.slice(0, lastSafe + 1);
+  }
+
+  // Close open braces/brackets
+  const stack = [];
+  inString = false;
+  escape = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escape = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') stack.push('}');
+    else if (ch === '[') stack.push(']');
+    else if (ch === '}' || ch === ']') stack.pop();
+  }
+  if (inString) s += '"';
+  // Remove dangling comma before close
+  s = s.replace(/,\s*$/, '');
+  while (stack.length) s += stack.pop();
+
+  try {
+    const parsed = JSON.parse(s);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch {
+    return null;
+  }
+  return null;
+};
+
 /** Parse JSON from Gemini text — handles raw JSON, ```json blocks, and embedded objects */
 export const parseGeminiJson = (text = '') => {
   if (text == null || typeof text !== 'string') {
@@ -209,11 +280,16 @@ export const parseGeminiJson = (text = '') => {
     } catch {
       const balanced = extractBalancedJsonObject(blocks[i]);
       if (balanced) return balanced;
+      const repaired = repairTruncatedJsonObject(blocks[i]);
+      if (repaired) return repaired;
     }
   }
 
   const balanced = extractBalancedJsonObject(trimmed);
   if (balanced) return balanced;
+
+  const repaired = repairTruncatedJsonObject(trimmed);
+  if (repaired) return repaired;
 
   throw new Error('Gemini response did not contain JSON');
 };
@@ -341,7 +417,7 @@ const createGeminiInteraction = async ({ body, apiKey, timeoutMs = GEMINI_REQUES
 
 /**
  * Classic generateContent API — works with standard AI Studio keys when
- * Interactions API returns 402/404/501.
+ * Interactions API returns 402/404/501 or returns non-JSON / truncated output.
  */
 const generateWithContentApi = async ({
   apiKey,
@@ -350,40 +426,102 @@ const generateWithContentApi = async ({
   userInput,
   maxOutputTokens = 4096,
   timeoutMs = GEMINI_REQUEST_TIMEOUT_MS,
+  targetType = 'page',
 }) => {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const response = await fetchGemini(
-    url,
+
+  const postGenerate = async (generationConfig) => {
+    const response = await fetchGemini(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: 'user', parts: [{ text: userInput }] }],
+          generationConfig,
+        }),
+      },
+      timeoutMs
+    );
+    const payload = await parseGeminiResponseBody(response);
+    return { response, payload };
+  };
+
+  // Prefer schema + no thinking so output is valid JSON and not eaten by thoughts
+  const configs = [
     {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemInstruction }] },
-        contents: [{ role: 'user', parts: [{ text: userInput }] }],
-        generationConfig: {
-          temperature: 0.4,
-          maxOutputTokens,
-          responseMimeType: 'application/json',
-        },
-      }),
+      temperature: 0.4,
+      maxOutputTokens,
+      responseMimeType: 'application/json',
+      responseSchema: buildAeoJsonSchema(targetType),
+      thinkingConfig: { thinkingBudget: 0 },
     },
-    timeoutMs
-  );
+    {
+      temperature: 0.4,
+      maxOutputTokens,
+      responseMimeType: 'application/json',
+      responseSchema: buildAeoJsonSchema(targetType),
+    },
+    {
+      temperature: 0.4,
+      maxOutputTokens,
+      responseMimeType: 'application/json',
+    },
+  ];
 
-  const payload = await parseGeminiResponseBody(response);
-  if (!response.ok) throwGeminiHttpError(response, payload);
+  let payload = null;
+  let lastError = null;
+  for (const generationConfig of configs) {
+    const { response, payload: next } = await postGenerate(generationConfig);
+    if (response.ok) {
+      payload = next;
+      break;
+    }
+    lastError = { response, payload: next };
+    const msg = next?.error?.message || '';
+    // Retry without unsupported fields (thinkingConfig / responseSchema on some models)
+    if (
+      response.status === 400 &&
+      /thinking|schema|response_schema|unknown name|invalid/i.test(msg)
+    ) {
+      continue;
+    }
+    throwGeminiHttpError(response, next);
+  }
+  if (!payload) {
+    throwGeminiHttpError(lastError.response, lastError.payload);
+  }
 
+  const candidate = payload?.candidates?.[0];
+  const finishReason = candidate?.finishReason || candidate?.finish_reason || '';
+  // Skip thought parts — only use visible model text
   const rawText =
-    payload?.candidates?.[0]?.content?.parts?.map((p) => p.text).filter(Boolean).join('\n') || '';
+    (Array.isArray(candidate?.content?.parts)
+      ? candidate.content.parts
+          .filter((p) => p?.text && !p.thought)
+          .map((p) => p.text)
+          .join('\n')
+      : '') || '';
+
   if (!rawText.trim()) {
-    const err = new Error('Gemini returned empty content');
+    const err = new Error(
+      finishReason === 'MAX_TOKENS'
+        ? 'Gemini ran out of output tokens before finishing JSON. Increase max output tokens in AEO settings and try again.'
+        : 'Gemini returned empty content'
+    );
     err.statusCode = 502;
     throw err;
+  }
+
+  if (finishReason === 'MAX_TOKENS') {
+    console.warn('[Gemini] generateContent finishReason=MAX_TOKENS — attempting truncated JSON repair');
   }
 
   const usageMeta = payload?.usageMetadata || {};
   return {
     rawText,
+    finishReason,
     usage: {
       promptTokens: usageMeta.promptTokenCount || 0,
       outputTokens: usageMeta.candidatesTokenCount || 0,
@@ -428,14 +566,114 @@ const parseInteractionPayload = (payload = {}) => {
   throw new Error('Gemini response did not contain JSON');
 };
 
+const escapeHtml = (s = '') =>
+  String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+const plainTextLength = (html = '') =>
+  String(html || '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim().length;
+
+/** Quill-friendly justified paragraphs */
+const justifyArticleHtml = (html = '') =>
+  String(html || '').replace(/<p(\s[^>]*)?>/gi, (full, attrs = '') => {
+    const a = attrs || '';
+    if (/ql-align-/i.test(a)) return full;
+    if (/class\s*=/i.test(a)) {
+      return full.replace(/class\s*=\s*(["'])([^"']*)\1/i, (_m, q, cls) => `class=${q}${cls} ql-align-justify${q}`);
+    }
+    return '<p class="ql-align-justify">';
+  });
+
+/**
+ * Build a full news-style HTML body: lead + sections + FAQs + key points.
+ * Expands short Gemini `content` by aggregating headings / faqs / summary.
+ */
+const aggregateArticleHtml = (data = {}, language = 'ta') => {
+  const content = String(data.content || '').trim();
+  const headings = Array.isArray(data.headings) ? data.headings.filter(Boolean) : [];
+  const faqs = Array.isArray(data.faqs)
+    ? data.faqs.filter((f) => f?.question && f?.answer)
+    : [];
+  const entities = Array.isArray(data.entities) ? data.entities.filter(Boolean) : [];
+  const keyPointsLabel = language === 'ta' ? 'முக்கிய அம்சங்கள்' : 'Key points';
+  const hasStructure = /<h2|<h3|<ul|<ol/i.test(content);
+
+  if (plainTextLength(content) >= 1400 && hasStructure) {
+    return justifyArticleHtml(content);
+  }
+
+  const parts = [];
+  if (data.directAnswer) {
+    parts.push(
+      `<p class="ql-align-justify"><strong>${escapeHtml(data.directAnswer)}</strong></p>`
+    );
+  }
+
+  if (content) {
+    parts.push(justifyArticleHtml(content));
+  } else if (data.aiSummary) {
+    parts.push(`<p class="ql-align-justify">${escapeHtml(data.aiSummary)}</p>`);
+  }
+
+  const usedFaq = new Set();
+  headings.forEach((heading, idx) => {
+    parts.push(`<h2>${escapeHtml(heading)}</h2>`);
+    const matchIdx = faqs.findIndex(
+      (f, i) =>
+        !usedFaq.has(i) &&
+        (String(f.question).includes(String(heading).slice(0, 10)) ||
+          String(heading).includes(String(f.question).slice(0, 10)))
+    );
+    const faqIdx = matchIdx >= 0 ? matchIdx : !usedFaq.has(idx) && faqs[idx] ? idx : -1;
+    if (faqIdx >= 0) {
+      usedFaq.add(faqIdx);
+      parts.push(`<p class="ql-align-justify">${escapeHtml(faqs[faqIdx].answer)}</p>`);
+    }
+  });
+
+  faqs.forEach((f, i) => {
+    if (usedFaq.has(i)) return;
+    parts.push(`<h2>${escapeHtml(f.question)}</h2>`);
+    parts.push(`<p class="ql-align-justify">${escapeHtml(f.answer)}</p>`);
+  });
+
+  if (entities.length) {
+    parts.push(`<h2>${keyPointsLabel}</h2>`);
+    parts.push(
+      `<ul>${entities
+        .slice(0, 8)
+        .map((e) => `<li>${escapeHtml(e)}</li>`)
+        .join('')}</ul>`
+    );
+  }
+
+  return parts.filter(Boolean).join('\n');
+};
+
 const buildSystemPrompt = (language = 'ta', targetType = 'page') => {
   const langLabel = language === 'ta' ? 'Tamil (தமிழ்)' : 'English';
   const articleNote =
     targetType === 'article'
       ? `
-This output is for the Add/Edit Article form. Populate every field accurately for the given topic.
-Use h1 as the article headline, excerpt as a short summary (1-2 sentences), and content as brief HTML (2-3 short paragraphs, 2 question-style h2 headings max).
-Use metaDescription for SEO meta. slugSuggestion: URL-safe slug. tags: 3-5 tags. faqs: 3 items max. Omit jsonLd.`
+This output is for the Add/Edit Article form. Populate every field for the given topic.
+- h1: strong news headline
+- excerpt: 1-2 sentence summary
+- content: FULL news article HTML (NOT a short blurb). Target 900–1600 characters of visible text (or ~5–8 paragraphs).
+  Structure content exactly like this (Quill-compatible HTML):
+  1) Opening lead <p class="ql-align-justify"><strong>...</strong></p>
+  2) 2–3 more <p class="ql-align-justify">...</p> body paragraphs with facts/context
+  3) At least 3 <h2> question-style section headings, each followed by 1–2 justified paragraphs
+  4) One <ul><li>...</li></ul> bullet list of key points (4–6 items)
+  5) Optional closing <p class="ql-align-justify">...</p>
+  Use <strong> for key names/places. Do NOT use markdown. Do NOT leave empty headings.
+- slugSuggestion: English URL-safe slug only (no Tamil/Tanglish)
+- tags: 3-5 tags; faqs: exactly 3 items with useful answers; omit jsonLd`
       : '';
 
   return `You are an expert SEO, AEO (Answer Engine Optimization), and GEO (Generative Engine Optimization) specialist for a Tamil news portal "The Great India News".
@@ -445,6 +683,7 @@ CRITICAL OUTPUT RULES:
 - Do NOT wrap in markdown code fences.
 - Do NOT add any text, explanation, or commentary before or after the JSON.
 - The response MUST start with { and end with }.
+${targetType === 'article' ? '- For article "content", write a COMPLETE structured news body (long form). Keep other SEO fields reasonably concise.' : '- Keep SEO strings concise so the JSON fits in one response.'}
 
 Required JSON schema:
 {
@@ -464,7 +703,7 @@ Required JSON schema:
   "internalLinks": [{"label":"string","url":"/path"}],
   "robots": "index,follow"${targetType === 'article' ? `,
   "excerpt": "short article summary",
-  "content": "<p>HTML article body with headings and paragraphs</p>",
+  "content": "full HTML article body with justified paragraphs, h2 sections, and a bullet list",
   "slugSuggestion": "url-safe-slug",
   "tags": ["tag1", "tag2"]` : ''}
 }
@@ -504,8 +743,11 @@ export const generateAeoGeoContent = async ({
     : 'medium';
   const thinkingLevel =
     targetType === 'article' || targetType === 'preview' ? 'minimal' : configuredThinking;
+  // Full article HTML needs a large budget (thinking+Tamil JSON used to truncate at 1024)
   const effectiveMaxTokens =
-    targetType === 'article' ? Math.min(maxOutputTokens, 1024) : maxOutputTokens;
+    targetType === 'article'
+      ? Math.max(maxOutputTokens, 8192)
+      : Math.max(maxOutputTokens, 2048);
   const requestTimeoutMs =
     targetType === 'article' ? Math.max(GEMINI_REQUEST_TIMEOUT_MS, 120000) : GEMINI_REQUEST_TIMEOUT_MS;
 
@@ -517,7 +759,7 @@ export const generateAeoGeoContent = async ({
     context.contentSnippet ? `Content snippet: ${String(context.contentSnippet).slice(0, 4000)}` : '',
     context.focusKeyword ? `Preferred focus keyword: ${context.focusKeyword}` : '',
     targetType === 'article'
-      ? 'Target: news article editor. Return JSON object only — no markdown fences.'
+      ? 'Target: news article editor. Return one JSON object only (no markdown). Write LONG structured HTML in "content" (lead + body paragraphs + 3 h2 sections + bullet key points). Justify paragraphs with class="ql-align-justify".'
       : 'Generate complete AEO/GEO optimization package as JSON.',
   ]
     .filter(Boolean)
@@ -525,6 +767,24 @@ export const generateAeoGeoContent = async ({
 
   const started = Date.now();
   const systemInstruction = buildSystemPrompt(language, targetType);
+
+  const runGenerateContentFallback = async (reason) => {
+    console.warn('[Gemini] Falling back to generateContent (%s)', reason);
+    const fallback = await generateWithContentApi({
+      apiKey: key,
+      model,
+      systemInstruction,
+      userInput,
+      maxOutputTokens: effectiveMaxTokens,
+      timeoutMs: requestTimeoutMs,
+      targetType,
+    });
+    return {
+      rawText: fallback.rawText,
+      usage: fallback.usage,
+      data: validateAeoPayload(parseGeminiJson(fallback.rawText)),
+    };
+  };
 
   let data;
   let usage = { promptTokens: 0, outputTokens: 0, totalTokens: 0 };
@@ -571,43 +831,61 @@ export const generateAeoGeoContent = async ({
       try {
         data = parseInteractionPayload(payload);
       } catch {
-        const err = new Error(parseError.message || 'Gemini response did not contain JSON');
-        err.statusCode = 502;
-        throw err;
+        // Non-JSON / truncated Interactions output → generateContent (structured JSON)
+        const fb = await runGenerateContentFallback(
+          parseError.message || 'Interactions JSON parse failed'
+        );
+        rawText = fb.rawText;
+        usage = fb.usage;
+        data = fb.data;
       }
     }
 
-    const usageMeta = payload?.usage || {};
-    usage = {
-      promptTokens: usageMeta.total_input_tokens || 0,
-      outputTokens: usageMeta.total_output_tokens || 0,
-      totalTokens: usageMeta.total_tokens || 0,
-    };
+    if (!data) {
+      const err = new Error('Gemini response did not contain JSON');
+      err.statusCode = 502;
+      throw err;
+    }
+
+    if (!usage.totalTokens) {
+      const usageMeta = payload?.usage || {};
+      usage = {
+        promptTokens: usageMeta.total_input_tokens || 0,
+        outputTokens: usageMeta.total_output_tokens || 0,
+        totalTokens: usageMeta.total_tokens || 0,
+      };
+    }
     rawText = rawText || JSON.stringify(data);
   } catch (interactionErr) {
     const code = interactionErr.statusCode || 0;
-    // Interactions API often returns 402/404 on free AI Studio keys — fall back
-    if (![402, 404, 501].includes(code) && !/402|billing|payment|not found|not supported/i.test(interactionErr.message || '')) {
+    const msg = interactionErr.message || '';
+    const shouldFallback =
+      [402, 404, 501, 502, 504].includes(code) ||
+      /402|billing|payment|not found|not supported|did not contain JSON|empty content|incomplete content|timed out/i.test(
+        msg
+      );
+
+    if (!shouldFallback) throw interactionErr;
+
+    try {
+      const fb = await runGenerateContentFallback(code || msg);
+      rawText = fb.rawText;
+      usage = fb.usage;
+      data = fb.data;
+    } catch (fallbackErr) {
+      // Prefer the more specific parse/token message for the UI
+      if (/did not contain JSON|MAX_TOKENS|empty content/i.test(fallbackErr.message || '')) {
+        fallbackErr.statusCode = fallbackErr.statusCode || 502;
+        throw fallbackErr;
+      }
       throw interactionErr;
     }
-    console.warn('[Gemini] Interactions API failed (%s) — using generateContent fallback', code || interactionErr.message);
-    const fallback = await generateWithContentApi({
-      apiKey: key,
-      model,
-      systemInstruction,
-      userInput,
-      maxOutputTokens: effectiveMaxTokens,
-      timeoutMs: requestTimeoutMs,
-    });
-    rawText = fallback.rawText;
-    usage = fallback.usage;
-    data = validateAeoPayload(parseGeminiJson(rawText));
   }
 
   const latencyMs = Date.now() - started;
 
   return {
-    data: normalizeGenerated(data),
+    data: normalizeGenerated(data, { targetType, language }),
     usage,
     model,
     latencyMs,
@@ -615,36 +893,47 @@ export const generateAeoGeoContent = async ({
   };
 };
 
-const normalizeGenerated = (data = {}) => ({
-  metaTitle: data.metaTitle || data.seoTitle || '',
-  metaDescription: data.metaDescription || '',
-  focusKeyword: data.focusKeyword || '',
-  secondaryKeywords: Array.isArray(data.secondaryKeywords) ? data.secondaryKeywords : [],
-  h1: data.h1 || '',
-  headings: Array.isArray(data.headings) ? data.headings : [],
-  directAnswer: data.directAnswer || '',
-  aiSummary: data.aiSummary || '',
-  entities: Array.isArray(data.entities) ? data.entities : [],
-  faqs: Array.isArray(data.faqs)
+const normalizeGenerated = (data = {}, { targetType = 'page', language = 'ta' } = {}) => {
+  const faqs = Array.isArray(data.faqs)
     ? data.faqs
         .filter((f) => f?.question && f?.answer)
         .map((f) => ({ question: String(f.question), answer: String(f.answer) }))
-    : [],
-  ogTitle: data.ogTitle || data.metaTitle || '',
-  ogDescription: data.ogDescription || data.metaDescription || '',
-  canonicalSuggestion: data.canonicalSuggestion || '',
-  internalLinks: Array.isArray(data.internalLinks)
-    ? data.internalLinks
-        .filter((l) => l?.url)
-        .map((l) => ({ label: l.label || l.url, url: l.url }))
-    : [],
-  jsonLd: data.jsonLd && typeof data.jsonLd === 'object' ? data.jsonLd : null,
-  robots: data.robots || 'index,follow',
-  excerpt: data.excerpt || data.metaDescription || '',
-  content: data.content || '',
-  slugSuggestion: data.slugSuggestion || '',
-  tags: Array.isArray(data.tags) ? data.tags : [],
-});
+    : [];
+  const headings = Array.isArray(data.headings) ? data.headings : [];
+  const entities = Array.isArray(data.entities) ? data.entities : [];
+  const base = {
+    metaTitle: data.metaTitle || data.seoTitle || '',
+    metaDescription: data.metaDescription || '',
+    focusKeyword: data.focusKeyword || '',
+    secondaryKeywords: Array.isArray(data.secondaryKeywords) ? data.secondaryKeywords : [],
+    h1: data.h1 || '',
+    headings,
+    directAnswer: data.directAnswer || '',
+    aiSummary: data.aiSummary || '',
+    entities,
+    faqs,
+    ogTitle: data.ogTitle || data.metaTitle || '',
+    ogDescription: data.ogDescription || data.metaDescription || '',
+    canonicalSuggestion: data.canonicalSuggestion || '',
+    internalLinks: Array.isArray(data.internalLinks)
+      ? data.internalLinks
+          .filter((l) => l?.url)
+          .map((l) => ({ label: l.label || l.url, url: l.url }))
+      : [],
+    jsonLd: data.jsonLd && typeof data.jsonLd === 'object' ? data.jsonLd : null,
+    robots: data.robots || 'index,follow',
+    excerpt: data.excerpt || data.metaDescription || '',
+    content: data.content || '',
+    slugSuggestion: data.slugSuggestion || '',
+    tags: Array.isArray(data.tags) ? data.tags : [],
+  };
+
+  if (targetType === 'article') {
+    base.content = aggregateArticleHtml(base, language);
+  }
+
+  return base;
+};
 
 export const testGeminiConnection = async (config = {}) => {
   const { key, source } = await resolveGeminiApiKey();

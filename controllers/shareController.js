@@ -108,13 +108,13 @@ export const toAbsoluteImageUrl = (image, req, seed = 'news') => {
   img = img.replace(/https?:\/\/(www\.)?thegreatindianews\.com/gi, ogHost);
   if (!img.startsWith('https://')) return fallback;
   if (img.startsWith(ogHost)) return img;
-  if (img.includes('onrender.com') && !/picsum\.photos/i.test(img)) return img;
-  // Publisher JPEG/PNG WhatsApp can often fetch directly (tv9 etc.)
-  if (/\.(jpe?g|png)$/i.test(img) && !/picsum\.photos|ndtvimg|\.ndtv\./i.test(img)) {
+  // Own uploads only — third-party CDNs (tv9 etc.) break many WhatsApp scrapes
+  if (img.includes('onrender.com') && img.includes('/uploads/') && !/picsum\.photos/i.test(img)) {
     return img;
   }
-  // Blocked CDNs / WebP / no extension → same-origin Render path proxy (no ?query)
   const api = getApiPublicUrl(req);
+  if (img.includes(`${api}/api/share/img/`)) return img;
+  // ALL external → Render path proxy (JPEG, no ?query) — same host as working crime images
   return `${api}/api/share/img/${toBase64Url(img)}.jpg`;
 };
 

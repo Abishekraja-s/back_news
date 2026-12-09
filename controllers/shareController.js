@@ -109,8 +109,13 @@ export const toAbsoluteImageUrl = (image, req, seed = 'news') => {
   if (!img.startsWith('https://')) return fallback;
   if (img.startsWith(ogHost)) return img;
   if (img.includes('onrender.com') && !/picsum\.photos/i.test(img)) return img;
-  // Proxy third-party (incl. picsum/tv9) via Netlify — path token, no ?query
-  return `${ogHost}/og/img/${toBase64Url(img)}.jpg`;
+  // Publisher JPEG/PNG WhatsApp can often fetch directly (tv9 etc.)
+  if (/\.(jpe?g|png)$/i.test(img) && !/picsum\.photos|ndtvimg|\.ndtv\./i.test(img)) {
+    return img;
+  }
+  // Blocked CDNs / WebP / no extension → same-origin Render path proxy (no ?query)
+  const api = getApiPublicUrl(req);
+  return `${api}/api/share/img/${toBase64Url(img)}.jpg`;
 };
 
 const BOT_RE =
@@ -258,12 +263,30 @@ export const shareNewsArticle = async (req, res, next) => {
   }
 };
 
+const fromBase64Url = (token = '') => {
+  const cleaned = String(token)
+    .replace(/\.jpe?g$/i, '')
+    .replace(/\.png$/i, '')
+    .replace(/\.webp$/i, '')
+    .trim();
+  const b64 = cleaned.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+  return Buffer.from(b64 + pad, 'base64').toString('utf8');
+};
+
 /**
- * GET /api/share/img?url= — fetch publisher image as JPEG for Netlify OG proxy.
- * Used when CDNs block Netlify IPs (e.g. c.ndtvimg.com → 403) or return WebP.
+ * GET /api/share/img?url=  OR  /api/share/img/:token.jpg
+ * Path form is WhatsApp-safe (no query string). Converts to JPEG when needed.
  */
 export const proxyShareImage = async (req, res) => {
-  const raw = String(req.query.url || '').trim();
+  let raw = String(req.query.url || '').trim();
+  if (!raw && req.params?.token) {
+    try {
+      raw = fromBase64Url(req.params.token);
+    } catch {
+      return res.status(400).type('text').send('Invalid token');
+    }
+  }
   let target;
   try {
     target = new URL(raw);

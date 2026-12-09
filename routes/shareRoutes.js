@@ -8,6 +8,8 @@ import {
 const router = express.Router();
 
 router.get('/img', proxyShareImage);
+// WhatsApp-safe path token (no query string): /api/share/img/<base64url>.jpg
+router.get('/img/:token', proxyShareImage);
 router.get('/news/:slug', shareNewsArticle);
 router.get('/news/:slug/meta', shareNewsMeta);
 
